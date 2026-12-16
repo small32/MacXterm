@@ -1,5 +1,5 @@
 import XCTest
-@testable import RustXterm
+@testable import MacXterm
 
 final class BookmarkCodecTests: XCTestCase {
     /// 实测 27 字段 SSH 布局（脱敏样例）。

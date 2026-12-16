@@ -1,6 +1,6 @@
 import Foundation
 
-/// RustXterm — macOS 原生终端（Swift）。
+/// MacXterm — macOS 原生终端（Swift）。
 /// 当前阶段：功能代码优先；界面由用户在 macOS 上补充。
 func main() {
     let args = CommandLine.arguments
@@ -8,11 +8,11 @@ func main() {
 
     switch cmd {
     case "about":
-        print("RustXterm — MobaXterm 风格的个人研究用终端（macOS 原生 Swift 实现）")
+        print("MacXterm — MobaXterm 风格的个人研究用终端（macOS 原生 Swift 实现）")
         print("功能：会话格式解码/导入导出、PTY 终端、SFTP 文件浏览")
     case "decode":
         guard args.count > 2 else {
-            print("用法: RustXterm decode <会话串>")
+            print("用法: MacXterm decode <会话串>")
             return
         }
         let value = args[2]
@@ -31,7 +31,7 @@ func main() {
         }
     case "import":
         guard args.count > 2 else {
-            print("用法: RustXterm import <MobaXterm.ini>")
+            print("用法: MacXterm import <MobaXterm.ini>")
             return
         }
         var service = SessionService()
@@ -44,7 +44,7 @@ func main() {
         }
     case "export":
         guard args.count > 2 else {
-            print("用法: RustXterm export <输出.ini> [--template <模板.ini>]")
+            print("用法: MacXterm export <输出.ini> [--template <模板.ini>]")
             return
         }
         var store: SessionStore
@@ -77,13 +77,13 @@ func main() {
             print("读取失败: \(e)")
         }
     default:
-        print("用法: RustXterm <about|decode VALUE|import INI|export OUT [--template INI]|list>")
+        print("用法: MacXterm <about|decode VALUE|import INI|export OUT [--template INI]|list>")
     }
 }
 
 private func storeURL() -> URL {
     FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".rustxterm/sessions.tsv")
+        .appendingPathComponent(".macxterm/sessions.tsv")
 }
 
 main()

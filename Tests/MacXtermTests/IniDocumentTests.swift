@@ -1,5 +1,5 @@
 import XCTest
-@testable import RustXterm
+@testable import MacXterm
 
 final class IniDocumentTests: XCTestCase {
     func testParseEncodeRoundtrip() {

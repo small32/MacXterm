@@ -1,4 +1,4 @@
-# RustXterm
+# MacXterm
 
 MobaXterm 风格的**原生 macOS 终端**（Swift + AppKit），个人研究用独立实现。
 
@@ -8,7 +8,7 @@ MobaXterm 风格的**原生 macOS 终端**（Swift + AppKit），个人研究用
 
 ```
 Package.swift
-Sources/RustXterm/
+Sources/MacXterm/
   main.swift              CLI 入口（about / decode / import / export / list）
   Core/
     Session.swift         会话模型（SessionPath 主键、ConnectionParams）
@@ -20,14 +20,14 @@ Sources/RustXterm/
     TermScreen.swift      VT/ANSI 终端屏幕模型
     SftpClient.swift      SFTP 协议抽象 + 本地文件浏览实现
   Resources/Assets/       像素级复刻用 sprite（已脱敏）
-Tests/RustXtermTests/     功能测试（codec / INI / store / service / 终端）
+Tests/MacXtermTests/     功能测试（codec / INI / store / service / 终端）
 pixel-spec.md             从截图实测反推的像素规格
 ```
 
 ## 构建（在 macOS 上）
 
 ```bash
-cd RustXterm
+cd MacXterm
 swift build
 swift test
 ```
@@ -35,11 +35,11 @@ swift test
 ## CLI 用法
 
 ```bash
-swift run RustXterm about
-swift run RustXterm decode '#109#0%10.0.0.1%22%user%...'
-swift run RustXterm import /path/to/MobaXterm.ini
-swift run RustXterm list
-swift run RustXterm export out.ini --template /path/to/MobaXterm.ini
+swift run MacXterm about
+swift run MacXterm decode '#109#0%10.0.0.1%22%user%...'
+swift run MacXterm import /path/to/MobaXterm.ini
+swift run MacXterm list
+swift run MacXterm export out.ini --template /path/to/MobaXterm.ini
 ```
 
 ## 说明

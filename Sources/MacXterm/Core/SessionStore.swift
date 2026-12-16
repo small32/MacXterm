@@ -18,7 +18,7 @@ public struct SessionStore: Equatable, Hashable {
 
     public var defaultPath: URL {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        return home.appendingPathComponent(".rustxterm/sessions.tsv")
+        return home.appendingPathComponent(".macxterm/sessions.tsv")
     }
 
     /// 添加会话；返回 true 表示已存在（调用方据此判断新增）。
@@ -105,7 +105,7 @@ public struct SessionStore: Equatable, Hashable {
     // MARK: - 读写
 
     public func save(to url: URL) throws {
-        var out = "# RustXterm sessions (research use, unofficial format)\n"
+        var out = "# MacXterm sessions (research use, unofficial format)\n"
         out += "settings\tbash\tdark\t0\n"
         for s in list() {
             let cols = [

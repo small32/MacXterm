@@ -11,7 +11,7 @@ public final class PtySession {
     private var masterFD: Int32 = -1
     private var childPID: pid_t = -1
     private var readSource: DispatchSourceRead?
-    private let queue = DispatchQueue(label: "rustxterm.pty", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "macxterm.pty", qos: .userInitiated)
 
     public init() {}
 
