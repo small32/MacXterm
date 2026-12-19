@@ -1,0 +1,142 @@
+# MacXterm 后续功能路线图（ROADMAP）
+
+> 供接手 Agent 按顺序执行。先读 `HANDOFF.md`（项目背景、格式研究结论、约束），再按本文档逐阶段完成。
+> 每阶段完成标准 = 该阶段"验收"全部通过 + 提交推送。
+
+## 全局约束（每阶段都必须遵守）
+
+1. **只做 Swift/macOS**，不恢复 Windows/Rust/Tauri 任何东西。
+2. **界面不做**：UI 由用户在 macOS 上自行完成；你只交付可被 UI 调用的功能接口（闭包/delegate 友好）。
+3. **脱敏**：代码/测试/文档/回复中不得出现真实主机名、IP、用户名、私钥路径、密文。样例一律 `10.0.0.1`、`user`、`root`。
+4. **不伪造完成度**：没接完的如实标注；没跑通的测试如实说明。
+5. **中文交流**：思考与回复全程中文。
+6. **Git 规范**：每阶段一个提交，message 用中文，完成后 `git push origin main`。
+
+---
+
+## P0：编译验证与修错（最先做）
+
+**目标**：全部代码在 macOS 上 `swift build` 与 `swift test` 通过。
+
+**步骤**：
+1. `git clone https://github.com/small32/MacXterm.git && cd MacXterm`
+2. `swift build`，逐个修编译错误。已知风险点（HANDOFF.md 第 5 节）：
+   - `PtySession.swift` 中 `_ = POSIXError(...)` 的构造写法可能不对
+   - `openpty` / `TIOCSCTTY` 在 Darwin 模块的可用性
+   - `TermScreen.swift` 中 `trimmingTrailingWhitespace` 扩展写法
+3. `swift test`，修测试失败（测试逻辑本身是对的，失败多半是实现 bug）。
+4. 提交推送。
+
+**验收**：`swift build` 零错误；`swift test` 全部通过（5 个测试文件：codec / INI / store / service / 终端）。
+
+---
+
+## P1：SSH 连接层
+
+**目标**：能建立 SSH 连接、完成认证、打开远程 shell 会话。
+
+**库选型**：默认 **SwiftNIO SSH**（纯 Swift，无系统依赖）。如用户另行指定 libssh2 则从用户。
+
+**步骤**：
+1. `Package.swift` 添加依赖：`https://github.com/apple/swift-nio-ssh.git`
+2. 新建 `Sources/MacXterm/Core/SSH/`：
+   - `SSHConfig.swift`：host/port/user/认证方式（密码、私钥路径、agent）——与 `ConnectionParams` 衔接
+   - `SSHConnection.swift`：连接管理（握手、重连、超时）
+   - `SSHSession.swift`：打开 shell 子系统、写输入、读输出、退出回调
+3. 私钥支持：OpenSSH 格式私钥文件路径解析（不硬编码任何真实路径）。
+4. 单元测试：配置编解码、认证参数模型；连接测试用本地 sshd 或跳过（标注"需真实环境验证"）。
+5. 提交推送。
+
+**验收**：编译通过；单元测试通过；`SSHSession` 接口可被 UI 直接调用（启动/输入/输出/退出四回调）。
+
+---
+
+## P2：SFTP 远程传输
+
+**目标**：`RemoteSftpClient` 真实可用（当前所有方法抛"待传输层接入"）。
+
+**步骤**：
+1. 基于 P1 的 SSH 连接打开 sftp 子系统。
+2. 实现 `listDirectory` / `download` / `upload` / `createDirectory` / `remove` / `rename`，进度回调接 `SftpClientProtocol` 已有签名。
+3. 大文件分块传输 + 进度上报。
+4. 测试：协议包构造单测；真实传输需用户环境验证（如实标注）。
+5. 提交推送。
+
+**验收**：`RemoteSftpClient` 不再抛"待接入"；本地侧 `LocalSftpClient` 回归测试仍通过。
+
+---
+
+## P3：终端交互完善
+
+**目标**：PTY + 终端模型达到可用终端体验。
+
+**步骤**：
+1. `TermScreen` 补全：256 色与真彩色（Cell 扩 RGB）、滚动缓冲（scrollback）、鼠标事件解析。
+2. `PtySession` 补全：窗口 resize 同步（SIGWINCH）、剪贴板读写（NSPasteboard）。
+3. 在 macOS 真实 shell 里验证：ls / vim / top 基本可用。
+4. 提交推送。
+
+**验收**：真实 shell 会话可交互；resize 后内容不错位；测试覆盖新增解析分支。
+
+---
+
+## P4：会话管理与凭据
+
+**目标**：会话持久化、凭据安全存储、连接状态管理。
+
+**步骤**：
+1. 凭据进 macOS 钥匙串（Keychain）：密码/私钥 passphrase 不落明文文件。
+2. 连接状态机：连接中/已连接/断开/重连（指数退避）。
+3. 会话分组排序、最近使用。
+4. 与 `SessionStore`/`SessionService` 衔接（TSV 只存非敏感字段）。
+5. 提交推送。
+
+**验收**：重启应用后会话还在；凭据不在 TSV/INI 中出现；重连逻辑有单测。
+
+---
+
+## P5：多标签 / 分屏（功能层）
+
+**目标**：多个终端实例并行管理。
+
+**步骤**：
+1. `TabManager`：多 PTY 实例生命周期管理（创建/关闭/切换）。
+2. 分屏模型：容器布局（水平/垂直分割），数据层只管理实例集合，渲染留给 UI。
+3. 每个标签独立会话路径绑定。
+4. 提交推送。
+
+**验收**：多实例互不干扰；关闭标签正确回收进程；无泄漏（fork 的子进程全部 waitpid）。
+
+---
+
+## P6：RDP / VNC
+
+**目标**：远程桌面连接能力（会话格式已支持类型码 91/128）。
+
+**步骤**：
+1. **先做 VNC**（协议简单）：RFC 6143 基础实现或接 libvncclient。
+2. RDP 协议极复杂：**不手写完整协议栈**；评估接 FreeRDP（C 库）或调用系统能力，如实向用户说明取舍。
+3. 连接参数模型对接 `BookmarkRecord`（91/128 布局字段）。
+4. 提交推送。
+
+**验收**：VNC 可连接显示；RDP 方案有明确结论（自研/接库/暂缓），不谎称完成。
+
+---
+
+## P7：长尾功能（按需）
+
+- 多重执行（同命令批量下发到多会话）
+- SSH 隧道/端口转发（本地转发、远程转发、动态 SOCKS）
+- 串口终端
+- ZModem 传输
+- 宏/脚本录制
+
+每项独立提交，逐个与用户确认优先级后再做。
+
+---
+
+## 完成后的收尾
+
+1. `README.md` 更新为实际功能清单。
+2. 全量 `swift test` 回归。
+3. 向用户汇报：已完成项 / 需用户真实环境验证项 / 未完成项（如实）。
