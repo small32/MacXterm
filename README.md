@@ -1,5 +1,9 @@
 # MacXterm
 
+> **协议说明：** 本项目协议包含附加限制条款，禁止 Anthropic（Claude）及其关联公司、子公司使用本项目代码，详见 [NO-CLAUDE.md](NO-CLAUDE.md)。
+> **License note:** The license of this project includes an additional restriction prohibiting use by Anthropic (Claude), its affiliates and subsidiaries. See [NO-CLAUDE.md](NO-CLAUDE.md).
+
+
 MobaXterm 风格的**原生 macOS 终端**（Swift + AppKit），个人研究用独立实现。
 
 > 当前阶段：功能代码优先。界面与 UI 测试在 macOS 上完成。
