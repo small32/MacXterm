@@ -1,8 +1,10 @@
 import Foundation
 import Darwin
+import AppKit
 
 /// macOS 原生 PTY 会话：forkpty/exec。
 /// 读输出、写输入在主线程外完成，回调派发到主线程；退出时回收子进程。
+/// 提供窗口尺寸同步（TIOCSWINSZ → SIGWINCH）与系统剪贴板读写（NSPasteboard）。
 public final class PtySession {
     public private(set) var isRunning = false
     public var onOutput: ((Data) -> Void)?
@@ -37,6 +39,15 @@ public final class PtySession {
         if pid == 0 {
             // 子进程：exec shell（默认 $SHELL，回退 /bin/zsh）
             let shell = command ?? ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+            // 给孩子进程设置终端能力，否则 vim/top 等全屏程序会因 TERM=dumb 退化为无语义屏幕。
+            if let term = getenv("TERM"), strcmp(term, "dumb") == 0 {
+                setenv("TERM", "xterm-256color", 1)
+            } else if getenv("TERM") == nil {
+                setenv("TERM", "xterm-256color", 1)
+            }
+            if getenv("COLORTERM") == nil {
+                setenv("COLORTERM", "truecolor", 1)
+            }
             // exec 时以 "-" 开头作为 login shell（argv[0] 设为 "-shell"）
             let argv0 = "-" + (shell as NSString).lastPathComponent
             let argv: [UnsafeMutablePointer<CChar>?] = [strdup(argv0), nil]
@@ -112,11 +123,35 @@ public final class PtySession {
         }
     }
 
-    /// 调整窗口大小。
+    /// 调整窗口大小。内核会向前台进程组发送 SIGWINCH，程序可据此重绘。
     public func resize(cols: UInt16, rows: UInt16) {
-        guard masterFD >= 0 else { return }
+        guard masterFD >= 0, cols > 0, rows > 0 else { return }
         var ws = winsize(ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0)
         _ = ioctl(masterFD, TIOCSWINSZ, &ws)
+    }
+
+    // MARK: - 剪贴板（NSPasteboard）
+
+    /// 读取系统剪贴板纯文本；没有文本时返回 nil。
+    public static func clipboardText() -> String? {
+        NSPasteboard.general.string(forType: .string)
+    }
+
+    /// 把文本写入系统剪贴板。
+    public static func setClipboardText(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    /// 读取系统剪贴板纯文本（实例方法，便于 UI 通过会话对象访问）。
+    public func clipboardText() -> String? {
+        Self.clipboardText()
+    }
+
+    /// 把文本写入系统剪贴板（实例方法）。
+    public func copyToClipboard(_ text: String) {
+        Self.setClipboardText(text)
     }
 
     /// 终止会话（先 SIGTERM，必要时 SIGKILL）。

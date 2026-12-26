@@ -82,6 +82,8 @@
 
 **验收**：真实 shell 会话可交互；resize 后内容不错位；测试覆盖新增解析分支。
 
+**状态：已完成**。`TermScreen` 支持 16/256/真彩色（`TermColor`，含冒号子参数 SGR）、scrollback（默认 1000 行，`ED 3` 清空）、备用屏（1049/1047/1048）、滚动区域（DECSTBM）、插入/删除行与字符（IL/DL/ICH/DCH/ECH）、光标可见性、鼠标模式（1000/1002/1003/1006/1015）解析与鼠标事件编码（`encodeMouseEvent`）、OSC 52 剪贴板写入回调；并修复了 CRLF 被 Swift 当成单个 Character 导致换行失效的潜伏 bug。`PtySession` 给子进程设置 TERM=xterm-256color / COLORTERM=truecolor，resize 经 TIOCSWINSZ 发送 SIGWINCH（实测 zsh trap 可收到），新增 NSPasteboard 剪贴板读写。真实 shell 验证：ls -G 产生彩色单元、vim 进入/退出备用屏并成功写入文件、top 显示进程表、resize 前后 stty size 正确（30x100 → 40x120）。未覆盖：宽字符/组合 emoji 的单格显示、鼠标悬停未实现、剪贴板仅纯文本。
+
 ---
 
 ## P4：会话管理与凭据

@@ -20,8 +20,8 @@ Sources/MacXterm/
     IniDocument.swift     INI 字节保真解析（GBK / BOM / CRLF）
     SessionStore.swift    TSV 存储（逐行容错、options 转义）
     SessionService.swift  导入/导出/会话树
-    PtySession.swift      macOS 原生 PTY（forkpty + exec）
-    TermScreen.swift      VT/ANSI 终端屏幕模型
+    PtySession.swift      macOS 原生 PTY（forkpty + exec、TERM、NSPasteboard 剪贴板）
+    TermScreen.swift      VT/ANSI 屏幕模型（16/256/真彩、scrollback、备用屏、鼠标、滚动区域、OSC 52）
     SftpClient.swift      SFTP 协议抽象 + 本地文件浏览 + 远程 SFTP 客户端
     SFTP/
       SFTPProtocol.swift   SFTP v3 编解码（帧/包/属性/状态码）
@@ -60,4 +60,5 @@ swift run MacXterm export out.ini --template /path/to/MobaXterm.ini
 - 导出保真：有原始串时按原布局重建，只覆盖 host/port/user；无原始串时用实测模板。
 - 会话串样例均已脱敏（不含真实 IP、用户名、密钥）。
 - SSH 连接层基于 SwiftNIO SSH：已支持密码/未加密 OpenSSH 私钥（Ed25519、ECDSA P-256/384/521）认证与远程 shell 会话；加密私钥、RSA 私钥、ssh-agent、端口转发尚未支持。
+- 终端：`TermScreen` 支持 256 色/真彩色、scrollback、备用屏、滚动区域与鼠标模式（1000/1002/1003/1006/1015）编码；`PtySession` resize 发 SIGWINCH、提供系统剪贴板读写；已用真实 shell 验证 ls/vim/top。
 - SFTP：`RemoteSftpClient` 通过 SSH 打开 `sftp` 子系统，已实现 listDirectory/download/upload/createDirectory/remove/rename（SFTP v3，32KB 分块 + 进度回调）；`LocalSftpClient` 用于本地侧浏览。
