@@ -99,6 +99,8 @@
 
 **验收**：重启应用后会话还在；凭据不在 TSV/INI 中出现；重连逻辑有单测。
 
+**状态：已完成**。`CredentialStore`（`KeychainCredentialStore` 用 `kSecClassGenericPassword`，`MemoryCredentialStore` 测试用）隔离保存密码/私钥口令，`SessionService` 通过 `setPassword`/`setKeyPassphrase`/`sshConfig(forSession:credentials:)` 衔接 P1；TSV/INI 只含非敏感字段（测试断言明文与 base64 均不出现）。`ConnectionStateMachine`（disconnected/connecting/connected/reconnecting/failed）+ `ConnectionRetryPolicy`（指数退避 1s、2s、4s… 上限 30s，可选抖动）+ `ConnectionManager`（驱动连接尝试、失败自动退避重试、连接丢失触发重连、retryNow、stop 取消）。`Session` 新增 `lastUsed`/`sortOrder` 并持久化到 TSV 第 9/10 列（旧文件兼容），`SessionStore` 提供 `touch`/`recent`/`sortedSessions(by:)`（path/name/lastUsed/group/custom）/`grouped`；CLI 新增 `recent`、`touch`、`credential set-password|set-passphrase|delete|status`（秘密只从 stdin 读、不打印），并支持 `MACXTERM_HOME` 隔离目录。全量 97 个单元测试通过；CLI 隔离目录端到端验证导入→touch→新进程 recent 仍在→钥匙串保存/查询/删除→TSV 无明文→钥匙串项已删。未覆盖：真实 SSH 连接上的自动重连集成、钥匙串访问提示/生物识别。
+
 ---
 
 ## P5：多标签 / 分屏（功能层）

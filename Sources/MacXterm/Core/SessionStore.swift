@@ -46,6 +46,112 @@ public struct SessionStore: Equatable, Hashable {
         sessions.removeValue(forKey: key) != nil
     }
 
+    // MARK: - 最近使用 / 排序 / 分组
+
+    /// 记录一次使用：更新 lastUsed（找不到会话返回 false）。
+    @discardableResult
+    public mutating func touch(_ ident: String, at date: Date = Date()) -> Bool {
+        guard let key = find(ident: ident), var session = sessions[key] else { return false }
+        session.lastUsed = date
+        sessions[key] = session
+        return true
+    }
+
+    /// 最近使用列表：按 lastUsed 降序（未使用的会话不出现），时间相同按路径升序。
+    public func recent(limit: Int? = nil) -> [Session] {
+        let used = sessions.values
+            .compactMap { s -> (Session, Date)? in s.lastUsed.map { (s, $0) } }
+            .sorted { a, b in
+                if a.1 != b.1 { return a.1 > b.1 }
+                return a.0.path < b.0.path
+            }
+            .map { $0.0 }
+        if let limit, limit >= 0 { return Array(used.prefix(limit)) }
+        return used
+    }
+
+    /// 会话排序方式。
+    public enum SortOrder: String, CaseIterable, Sendable {
+        /// 路径字典序（`list()` 的默认行为）
+        case path
+        /// 显示名（不区分大小写），同名按路径
+        case name
+        /// 最近使用降序，未使用排最后
+        case lastUsed
+        /// 分组升序（未分组排最后），组内按 sortOrder 升序再按名称
+        case group
+        /// 仅自定义权重 sortOrder 升序，再按路径
+        case custom
+    }
+
+    /// 按指定方式排序返回会话列表。
+    public func sortedSessions(by order: SortOrder = .path) -> [Session] {
+        let all = Array(sessions.values)
+        switch order {
+        case .path:
+            return all.sorted { $0.path < $1.path }
+        case .name:
+            return all.sorted {
+                let c = $0.name.localizedCaseInsensitiveCompare($1.name)
+                if c != .orderedSame { return c == .orderedAscending }
+                return $0.path < $1.path
+            }
+        case .lastUsed:
+            return all.sorted { a, b in
+                switch (a.lastUsed, b.lastUsed) {
+                case let (x?, y?) where x != y: return x > y
+                case (nil, .some): return false
+                case (.some, nil): return true
+                case (.some, .some), (nil, nil):
+                    return a.path < b.path
+                }
+            }
+        case .group:
+            return all.sorted { a, b in
+                switch (a.group, b.group) {
+                case (nil, .some): return false
+                case (.some, nil): return true
+                case let (ga?, gb?) where ga != gb: return ga < gb
+                default: break
+                }
+                if a.sortOrder != b.sortOrder { return a.sortOrder < b.sortOrder }
+                let c = a.name.localizedCaseInsensitiveCompare(b.name)
+                if c != .orderedSame { return c == .orderedAscending }
+                return a.path < b.path
+            }
+        case .custom:
+            return all.sorted { a, b in
+                if a.sortOrder != b.sortOrder { return a.sortOrder < b.sortOrder }
+                return a.path < b.path
+            }
+        }
+    }
+
+    /// 分组视图：命名分组按名称升序，未分组会话放在最后。
+    public struct Group: Equatable, Hashable {
+        /// 分组名；nil 表示未分组。
+        public var name: String?
+        public var sessions: [Session]
+        /// 用于显示的分组标题。
+        public var displayName: String { name ?? "未分组" }
+    }
+
+    public func grouped(by innerOrder: SortOrder = .custom) -> [Group] {
+        let all = sortedSessions(by: innerOrder)
+        var dict: [String?: [Session]] = [:]
+        for s in all { dict[s.group, default: []].append(s) }
+        var named = dict.filter { $0.key != nil }.sorted { ($0.key ?? "") < ($1.key ?? "") }
+        if let ungrouped = dict[nil] {
+            named.append((key: nil, value: ungrouped))
+        }
+        return named.map { Group(name: $0.key, sessions: $0.value) }
+    }
+
+    /// 返回指定分组（nil 为未分组）的会话，按组内顺序。
+    public func sessions(inGroup group: String?) -> [Session] {
+        grouped(by: .custom).first { $0.name == group }?.sessions ?? []
+    }
+
     // MARK: - 转义
 
     private static func escape(_ s: String) -> String {
@@ -116,7 +222,9 @@ public struct SessionStore: Equatable, Hashable {
                 String(s.conn.port),
                 s.conn.user.map(Self.escape) ?? "-",
                 s.group.map(Self.escape) ?? "-",
-                Self.encodeOptions(s.options)
+                Self.encodeOptions(s.options),
+                s.lastUsed.map { String($0.timeIntervalSince1970) } ?? "-",
+                String(s.sortOrder)
             ]
             out += cols.joined(separator: "\t") + "\n"
         }
@@ -159,11 +267,17 @@ public struct SessionStore: Equatable, Hashable {
             let user = cols[5] == "-" ? nil : unescape(cols[5])
             let group = cols.count > 6 && cols[6] != "-" ? unescape(cols[6]) : nil
             let options = cols.count > 7 ? decodeOptions(cols[7]) : [:]
+            // 第 9 列 lastUsed（Unix 秒，可带小数）；第 10 列 sortOrder。旧文件没有这两列。
+            var lastUsed: Date? = nil
+            if cols.count > 8, cols[8] != "-", let ts = TimeInterval(cols[8]) {
+                lastUsed = Date(timeIntervalSince1970: ts)
+            }
+            let sortOrder = cols.count > 9 ? (Int(cols[9]) ?? 0) : 0
             let path = SessionPath.parse(unescape(cols[0]))
             let name = unescape(cols[1])
             let s = Session(path: path, name: name, kind: kind,
                             conn: ConnectionParams(host: unescape(cols[3]), port: port, user: user),
-                            group: group, options: options)
+                            group: group, options: options, lastUsed: lastUsed, sortOrder: sortOrder)
             store.add(s)
         }
         return .success((store, warnings))

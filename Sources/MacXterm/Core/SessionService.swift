@@ -117,6 +117,107 @@ public struct SessionService {
         return (Data(doc.encode()), entries.count)
     }
 
+    // MARK: - 最近使用 / 分组 / 排序
+
+    /// 记录一次使用（更新 lastUsed）。返回是否找到该会话。
+    @discardableResult
+    public mutating func touch(_ ident: String, at date: Date = Date()) -> Bool {
+        store.touch(ident, at: date)
+    }
+
+    /// 最近使用列表。
+    public func recent(limit: Int? = nil) -> [Session] {
+        store.recent(limit: limit)
+    }
+
+    /// 排序后的会话列表。
+    public func sortedSessions(by order: SessionStore.SortOrder = .path) -> [Session] {
+        store.sortedSessions(by: order)
+    }
+
+    /// 分组视图。
+    public func groupedSessions(by innerOrder: SessionStore.SortOrder = .custom) -> [SessionStore.Group] {
+        store.grouped(by: innerOrder)
+    }
+
+    // MARK: - 凭据（钥匙串）
+
+    /// 私钥路径选项键（非敏感，可随 TSV 保存）。
+    public static let privateKeyPathOption = "mx.privateKeyPath"
+
+    /// 为会话设置/更新密码（写入凭据存储，不写 TSV）。
+    public func setPassword(_ password: String, forSession ident: String,
+                            credentials: CredentialStore) throws {
+        guard let key = store.find(ident: ident) else { throw CredentialError.invalidSecret("会话不存在: \(ident)") }
+        try credentials.setSecret(password, kind: .password, forSession: key)
+    }
+
+    /// 读取会话密码；没有则返回 nil。
+    public func password(forSession ident: String, credentials: CredentialStore) throws -> String? {
+        guard let key = store.find(ident: ident) else { return nil }
+        return try credentials.secret(kind: .password, forSession: key)
+    }
+
+    /// 为会话设置/更新私钥口令（写入凭据存储，不写 TSV）。
+    public func setKeyPassphrase(_ passphrase: String, forSession ident: String,
+                                 credentials: CredentialStore) throws {
+        guard let key = store.find(ident: ident) else { throw CredentialError.invalidSecret("会话不存在: \(ident)") }
+        try credentials.setSecret(passphrase, kind: .keyPassphrase, forSession: key)
+    }
+
+    /// 读取私钥口令；没有则返回 nil。
+    public func keyPassphrase(forSession ident: String, credentials: CredentialStore) throws -> String? {
+        guard let key = store.find(ident: ident) else { return nil }
+        return try credentials.secret(kind: .keyPassphrase, forSession: key)
+    }
+
+    /// 指定会话使用某个私钥文件（只保存非敏感路径到 session.options）。
+    @discardableResult
+    public mutating func setPrivateKeyPath(_ path: String?, forSession ident: String) -> Bool {
+        guard let key = store.find(ident: ident), var session = store.sessions[key] else { return false }
+        if let path, !path.isEmpty {
+            session.options[Self.privateKeyPathOption] = path
+        } else {
+            session.options.removeValue(forKey: Self.privateKeyPathOption)
+        }
+        store.sessions[key] = session
+        return true
+    }
+
+    /// 用会话与凭据构造 SSH 配置（衔接 P1 SSHConnection）。
+    /// 优先：已存密码 → 私钥路径 + 钥匙串口令 → 私钥路径（无口令）→ .custom。
+    public func sshConfig(forSession ident: String, credentials: CredentialStore,
+                          privateKeyPath: String? = nil) throws -> SSHConfig {
+        guard let key = store.find(ident: ident), let session = store.sessions[key] else {
+            throw SSHError.invalidConfig("会话不存在: \(ident)")
+        }
+        guard !session.conn.host.isEmpty else { throw SSHError.invalidConfig("会话缺少主机") }
+        let user = session.conn.user ?? ""
+        guard !user.isEmpty else { throw SSHError.invalidConfig("会话缺少用户名") }
+        let port = session.conn.port == 0 ? SSHConfig.defaultPort : session.conn.port
+
+        let auth: SSHAuthMethod
+        if let pwd = try credentials.secret(kind: .password, forSession: key) {
+            auth = .password(pwd)
+        } else if let path = privateKeyPath ?? session.options[Self.privateKeyPathOption], !path.isEmpty {
+            let pass = try credentials.secret(kind: .keyPassphrase, forSession: key)
+            auth = .privateKey(path: path, passphrase: pass)
+        } else {
+            auth = .custom
+        }
+        return SSHConfig(host: session.conn.host, port: port, user: user, authMethod: auth)
+    }
+
+    /// 删除会话及其全部凭据（防止删除后钥匙串残留）。
+    @discardableResult
+    public mutating func removeSession(_ ident: String, credentials: CredentialStore? = nil) throws -> Bool {
+        guard let key = store.find(ident: ident) else { return false }
+        if let credentials {
+            try credentials.removeAll(forSession: key)
+        }
+        return store.remove(key: key)
+    }
+
     // MARK: - 会话树
 
     public struct TreeNode: Equatable, Hashable {

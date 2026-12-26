@@ -37,8 +37,8 @@ func main() {
         var service = SessionService()
         do {
             let n = try service.importINI(path: URL(fileURLWithPath: args[2]))
-            try service.store.save(to: service.store.defaultPath)
-            print("已导入 \(n) 个会话到 \(service.store.defaultPath.path)")
+            try service.store.save(to: storeURL())
+            print("已导入 \(n) 个会话到 \(storeURL().path)")
         } catch {
             print("导入失败: \(error)")
         }
@@ -76,13 +76,121 @@ func main() {
         case .failure(let e):
             print("读取失败: \(e)")
         }
+    case "recent":
+        // MacXterm recent [数量]：按最近使用时间倒序
+        let limit = args.count > 2 ? Int(args[2]) : nil
+        loadStoreAndSave { store in
+            let sessions = store.recent(limit: limit)
+            if sessions.isEmpty { print("(无最近使用记录)") }
+            let fmt = DateFormatter()
+            fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            for s in sessions {
+                let ts = s.lastUsed.map { fmt.string(from: $0) } ?? "-"
+                print("\(ts)\t\(s.path.display)\t\(s.displayAddr)")
+            }
+        }
+    case "touch":
+        guard args.count > 2 else {
+            print("用法: MacXterm touch <会话路径或名称>")
+            return
+        }
+        var service = SessionService()
+        guard case .success(let (loaded, _)) = SessionStore.load(from: storeURL()) else {
+            print("读取失败")
+            return
+        }
+        service.store = loaded
+        if service.touch(args[2]) {
+            do {
+                try service.store.save(to: storeURL())
+                print("已更新最近使用: \(args[2])")
+            } catch { print("保存失败: \(error)") }
+        } else {
+            print("未找到会话: \(args[2])")
+        }
+    case "credential":
+        handleCredential(args)
     default:
-        print("用法: MacXterm <about|decode VALUE|import INI|export OUT [--template INI]|list>")
+        print("用法: MacXterm <about|decode VALUE|import INI|export OUT [--template INI]|list|recent [N]|touch IDENT|credential set-password|set-passphrase|delete|status IDENT>")
     }
 }
 
+/// 读取存储并访问；不做写回（展示类命令用）。
+private func loadStoreAndSave(_ body: (SessionStore) -> Void) {
+    switch SessionStore.load(from: storeURL()) {
+    case .success(let (store, warnings)):
+        for w in warnings { print("警告: 第 \(w.lineNo) 行 \(w.message)") }
+        body(store)
+    case .failure(let e):
+        print("读取失败: \(e)")
+    }
+}
+
+/// 凭据命令：秘密只从标准输入读取（避免出现在进程参数/历史中），不打印秘密值。
+private func handleCredential(_ args: [String]) {
+    guard args.count > 3 else {
+        print("用法: MacXterm credential <set-password|set-passphrase|delete|status> <会话>")
+        return
+    }
+    let action = args[2]
+    let ident = args[3]
+    var service = SessionService()
+    switch SessionStore.load(from: storeURL()) {
+    case .success(let (store, _)): service.store = store
+    case .failure(let e):
+        print("读取存储失败: \(e)")
+        return
+    }
+    let credentials = KeychainCredentialStore()
+    do {
+        switch action {
+        case "set-password":
+            let secret = readSecretFromStdin()
+            try service.setPassword(secret, forSession: ident, credentials: credentials)
+            print("已保存密码到钥匙串: \(ident)")
+        case "set-passphrase":
+            let secret = readSecretFromStdin()
+            try service.setKeyPassphrase(secret, forSession: ident, credentials: credentials)
+            print("已保存私钥口令到钥匙串: \(ident)")
+        case "delete":
+            guard let key = service.store.find(ident: ident) else {
+                print("未找到会话: \(ident)")
+                return
+            }
+            if service.store.remove(key: key) {
+                try credentials.removeAll(forSession: key)
+                try service.store.save(to: storeURL())
+                print("已删除会话及其凭据: \(ident)")
+            }
+        case "status":
+            guard let key = service.store.find(ident: ident) else {
+                print("未找到会话: \(ident)")
+                return
+            }
+            let hasPwd = try credentials.secret(kind: .password, forSession: key) != nil
+            let hasPass = try credentials.secret(kind: .keyPassphrase, forSession: key) != nil
+            print("密码: \(hasPwd ? "已保存" : "无")\t私钥口令: \(hasPass ? "已保存" : "无")")
+        default:
+            print("未知凭据操作: \(action)")
+        }
+    } catch {
+        print("凭据操作失败: \(error)")
+    }
+}
+
+private func readSecretFromStdin() -> String {
+    let data = FileHandle.standardInput.readDataToEndOfFile()
+    var s = String(decoding: data, as: UTF8.self)
+    while s.hasSuffix("\n") || s.hasSuffix("\r") { s.removeLast() }
+    return s
+}
+
 private func storeURL() -> URL {
-    FileManager.default.homeDirectoryForCurrentUser
+    // 可用 MACXTERM_HOME 指定会话目录（隔离测试）；默认 ~/.macxterm。
+    if let override = ProcessInfo.processInfo.environment["MACXTERM_HOME"], !override.isEmpty {
+        return URL(fileURLWithPath: override).appendingPathComponent("sessions.tsv")
+    }
+    return FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".macxterm/sessions.tsv")
 }
 

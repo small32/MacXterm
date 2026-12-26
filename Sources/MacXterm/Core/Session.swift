@@ -98,18 +98,24 @@ public struct Session: Codable, Hashable, Identifiable {
     public var group: String?
     /// 未知字段的保留区（如 moba.bookmark 原始串、fN 摊平字段）。
     public var options: [String: String]
+    /// 最近使用时间（`SessionStore.touch` 更新）；持久化在 TSV 非敏感列中。
+    public var lastUsed: Date?
+    /// 分组内自定义排序权重（小的在前；默认 0）。
+    public var sortOrder: Int
 
     public var id: String { path.key }
 
     public init(path: SessionPath, name: String, kind: SessionKind,
                 conn: ConnectionParams = ConnectionParams(), group: String? = nil,
-                options: [String: String] = [:]) {
+                options: [String: String] = [:], lastUsed: Date? = nil, sortOrder: Int = 0) {
         self.path = path
         self.name = name
         self.kind = kind
         self.conn = conn
         self.group = group
         self.options = options
+        self.lastUsed = lastUsed
+        self.sortOrder = sortOrder
     }
 
     public init(name: String, kind: SessionKind, host: String, port: UInt16) {

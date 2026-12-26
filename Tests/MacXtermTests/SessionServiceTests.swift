@@ -66,4 +66,38 @@ final class SessionServiceTests: XCTestCase {
         let s = Session(path: p, name: "A (root)", kind: .ssh)
         XCTAssertEqual(service.bookmarkKey(s), "A (root)")
     }
+
+    func testSessionPersistsAcrossRestartWithRecentAndCredentials() throws {
+        // 模拟应用重启：进程 1 导入、touch、保存；进程 2 从 TSV 重新加载。
+        let iniText = "[Bookmarks]\r\nSubRep=\r\nImgNum=1\r\nDemo=\(ssh27)\r\n"
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mx-p4-restart-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let iniURL = dir.appendingPathComponent("MobaXterm.ini")
+        try iniText.write(to: iniURL, atomically: true, encoding: .utf8)
+        let tsvURL = dir.appendingPathComponent("sessions.tsv")
+
+        var first = SessionService()
+        try first.importINI(path: iniURL)
+        let when = Date(timeIntervalSince1970: 1_750_000_000)
+        XCTAssertTrue(first.touch("Bookmarks\\Demo", at: when))
+        try first.store.save(to: tsvURL)
+
+        // “重启”后的新实例
+        let loaded = try SessionStore.load(from: tsvURL).get()
+        XCTAssertTrue(loaded.1.isEmpty)
+        var restarted = SessionService(store: loaded.0)
+        XCTAssertEqual(restarted.store.list().count, 1)
+        let s = try XCTUnwrap(restarted.store.list().first)
+        XCTAssertEqual(s.name, "Demo")
+        XCTAssertEqual(s.conn.host, "10.0.0.1")
+        XCTAssertEqual(s.conn.port, 22)
+        XCTAssertEqual(s.conn.user, "root")
+        XCTAssertEqual(s.lastUsed, when)
+        XCTAssertEqual(restarted.recent(limit: 1).map { $0.name }, ["Demo"])
+        // 重启后导出仍逐字节保真
+        let exported = try restarted.exportINI()
+        XCTAssertTrue(String(data: exported.data, encoding: .utf8)?.contains(ssh27) == true)
+    }
 }

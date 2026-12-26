@@ -24,11 +24,15 @@ Package.swift               SwiftPM 包（macOS 13+，可执行目标 MacXterm +
 Sources/MacXterm/
   main.swift                CLI 入口（about / decode / import / export / list）
   Core/
-    Session.swift           会话模型：SessionPath（层级路径主键）、Session、ConnectionParams、SessionKind
+    Session.swift           会话模型：SessionPath（层级路径主键）、Session（含 lastUsed/sortOrder）、ConnectionParams、SessionKind
     BookmarkCodec.swift     格式 A/B/C 编解码 + BookmarkTemplate（实测骨架模板）
     IniDocument.swift       字节保真 INI：逐字节切行、GBK 保真、BOM/CRLF 保留、按节替换
-    SessionStore.swift      TSV 存储：逐行容错、options 转义、BOM 头
-    SessionService.swift    业务服务：INI 导入、导出（模板保真）、会话树
+    SessionStore.swift      TSV 存储：逐行容错、options 转义、lastUsed/sortOrder、touch/recent、排序与分组
+    SessionService.swift    业务服务：INI 导入、导出（模板保真）、会话树、凭据衔接（setPassword/sshConfig/removeSession）
+    Credentials/
+      CredentialStore.swift 凭据存储协议 + KeychainCredentialStore（钥匙串）+ MemoryCredentialStore
+    Connection/
+      ConnectionStateMachine.swift 连接状态机 + ConnectionRetryPolicy（指数退避）+ ConnectionManager（重连执行器）
     PtySession.swift        macOS 原生 PTY：forkpty + exec，GCD 读源，TERM 设置，NSPasteboard 剪贴板读写
     TermScreen.swift        VT/ANSI 屏幕模型：光标/清屏/SGR 16/256/真彩色、scrollback、备用屏、滚动区域、鼠标模式与编码、OSC 52
     SftpClient.swift        SFTP 协议抽象 + LocalSftpClient（本地浏览，可用）+ RemoteSftpClient（经 SSH 的 SFTP v3 实现）
@@ -41,7 +45,7 @@ Sources/MacXterm/
       SSHSession.swift      SSH shell 会话：PTY+shell 请求、写输入、输出/退出回调、resize
       OpenSSHKey.swift      OpenSSH 私钥文件解析（Ed25519 / ECDSA P-256/384/521）
   Resources/Assets/         sprite 资源（11 张 png，已脱敏），供界面复刻用
-Tests/MacXtermTests/        8 个测试文件：codec / INI / store / service / 终端 / SSH 配置 / 私钥解析 / SFTP 协议与本地客户端
+Tests/MacXtermTests/        12 个测试文件：codec / INI / store / service / 终端 / SSH 配置 / 私钥解析 / SFTP 协议与本地客户端 / 凭据 / 连接状态机与重连
 pixel-spec.md               像素级界面规格（从截图实测反推，含 macOS 适配章节）
 ```
 
@@ -98,7 +102,8 @@ User sessions\Project\Session
 3. **终端交互（P3）已完成**：`TermScreen` 扩展了 `TermColor`（`.palette(0..255)` / `.rgb`）、scrollback（`scrollback`、`fullText`、`maxScrollback`）、备用屏（1049/1047/1048）、滚动区域（DECSTBM）、IL/DL/ICH/DCH/ECH、DECTCEM 光标可见性、鼠标模式（1000/1002/1003/1006/1015）解析与 `encodeMouseEvent` 编码、OSC 52 剪贴板回调；修复 CRLF 被 Swift 当作单个 Character 导致换行失效的潜伏 bug。`PtySession` 设 TERM=xterm-256color/COLORTERM=truecolor，resize 发 SIGWINCH（实测 zsh trap 收到），新增静态/实例的 `clipboardText()`/`setClipboardText`/`copyToClipboard`（NSPasteboard）。真实 shell 验证过 ls -G 彩色、vim 备用屏与写文件、top 进程表、resize 前后 stty size 正确。**未覆盖**：宽字符/组合 emoji（按 Character 存 Cell）、鼠标悬停语义、剪贴板仅纯文本、`feed(Data)` 跨块 UTF-8 拆分未做流式解码。
 4. **PTY 未在真实环境验证**：已用真实 zsh 验证过启动、输出、resize、退出回收；仍需在 UI 集成场景复测。
 5. **SSH 连接层（P1）已完成基础可用**：`SSHConnection`（握手/认证/超时/关闭）+ `SSHSession`（PTY + shell、写入、输出/退出回调、resize）+ `OpenSSHKey`（Ed25519、ECDSA P-256/384/521 私钥解析）。已用临时本地 sshd 做过端到端验证：私钥认证、打开 shell、写命令读回显、`stty size` 确认 PTY 尺寸、`exit` 退出码 0、错误主机密钥 pin 被拒、缺失私钥/端口不可达均正确报错不崩溃。**尚未支持**：密码认证未实测（仅代码路径）、加密私钥（bcrypt）不支持、RSA 私钥不支持、ssh-agent 不支持、`SSHConnection.globalRequestDelegate`/端口转发未接。
-6. **界面未开始**（用户安排，Agent 不做）。
+6. **会话管理与凭据（P4）已完成**：`KeychainCredentialStore`（Security 框架 generic password，测试用唯一 service 清理）与 `MemoryCredentialStore`；`SessionService` 的 `setPassword`/`password`/`setKeyPassphrase`/`keyPassphrase`/`setPrivateKeyPath`/`sshConfig(forSession:credentials:)`/`removeSession`。`ConnectionStateMachine`+`ConnectionRetryPolicy`+`ConnectionManager` 已单测（退避 1/2/4…30s、最多 N 次、连接丢失重连、retryNow、stop 取消）。`SessionStore.touch/recent/sortedSessions/grouped`，CLI `recent`/`touch`/`credential`（秘密经 stdin，不打印；`MACXTERM_HOME` 可隔离目录）。**未覆盖**：真实 SSH 连接上的自动重连集成（Manager 只提供回调式 connect 闭包，UI 需把 SSHConnection.connect 传进去并调用 connectionLost）、钥匙串访问控制/生物识别提示、sudo/SSH agent 凭据。
+7. **界面未开始**（用户安排，Agent 不做）。
 
 ## 6. 功能补齐优先级（与用户确认过）
 
@@ -108,7 +113,7 @@ User sessions\Project\Session
 | P1 | SSH 连接层（SwiftNIO SSH） | **已完成基础能力**（本地提交 `af2fd56`），遗留见第 5 节 |
 | P2 | SFTP 远程传输（接 P1 的 SSH 子系统） | **已完成**（本地提交），遗留见第 5 节 |
 | P3 | 终端交互完善（真彩色、鼠标、剪贴板、resize 同步） | **已完成**（本地提交），遗留见第 5 节 |
-| P4 | 会话管理（连接状态、重连、钥匙串凭据、分组排序） | 依赖 P1 |
+| P4 | 会话管理（连接状态、重连、钥匙串凭据、分组排序） | **已完成**（本地提交），遗留见第 5 节 |
 | P5 | 多标签/分屏（多 PTY 实例） | 依赖 P3 |
 | P6 | RDP / VNC（协议栈大，放到 SSH/SFTP 稳定后） | 未开始 |
 | P7 | 多重执行、SSH 隧道、串口、ZModem、宏 | 长尾 |
