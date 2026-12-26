@@ -1,0 +1,269 @@
+import Foundation
+import Network
+import CoreGraphics
+
+public enum DesktopError: Error, Equatable {
+    case invalidBookmark, unsupportedProtocol, unencryptedNotAllowed, authenticationRequired
+    case rejected, invalidFrame, unsupportedEncoding, closed, timeout, invalidState
+    case invalidTrustAnchor, invalidVNCPassword, authenticationFailed, tlsFailed
+}
+
+public struct DesktopEndpoint {
+    public let kind: SessionKind
+    public let host: String
+    public let port: UInt16
+    public let username: String?
+
+    public init(bookmark: BookmarkRecord) throws {
+        guard let kind = bookmark.kind, kind == .vnc || kind == .rdp,
+              let host = bookmark.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !host.isEmpty, !host.utf8.contains(0) else { throw DesktopError.invalidBookmark }
+        self.kind = kind
+        self.host = host
+        if bookmark.fields.count > 2, !bookmark.fields[2].isEmpty {
+            guard let port = bookmark.port, port != 0 else { throw DesktopError.invalidBookmark }
+            self.port = port
+        } else {
+            port = kind == .vnc ? 5900 : 3389
+        }
+        username = kind == .rdp ? bookmark.user : nil
+    }
+}
+
+public struct VNCFrame {
+    public let width: Int
+    public let height: Int
+    public fileprivate(set) var rgba: Data
+
+    public var image: CGImage? {
+        guard let provider = CGDataProvider(data: rgba as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                       bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    }
+}
+
+private extension FixedWidthInteger {
+    var wire: [UInt8] { withUnsafeBytes(of: bigEndian) { Array($0) } }
+}
+
+/// Run connect and nextFrame serially on a worker; input and close may run on another queue.
+public final class VNCClient {
+    private let connection: NWConnection
+    private let state = NSLock()
+    private var started = false
+    private var closed = false
+    private var dimensions: (Int, Int)?
+    private var frame: VNCFrame?
+    private var pending = Data()
+    private let waiter = NSLock()
+    private var active: Reply?
+    private var incremental = false
+    private var tlsPassword: (() throws -> String)?
+    private let encrypted: Bool
+
+    /// TLS wraps RFB from byte zero; this is not an in-band VeNCrypt upgrade.
+    public init(endpoint: DesktopEndpoint, trustedRootDER: Data? = nil,
+                tlsPassword: @escaping () throws -> String) throws {
+        guard endpoint.kind == .vnc else { throw DesktopError.unsupportedProtocol }
+        let parameters = try VNCAuthentication.parameters(host: endpoint.host, trustedRootDER: trustedRootDER)
+        connection = NWConnection(host: NWEndpoint.Host(endpoint.host),
+                                  port: NWEndpoint.Port(rawValue: endpoint.port)!, using: parameters)
+        self.tlsPassword = tlsPassword
+        encrypted = true
+    }
+
+    public init(endpoint: DesktopEndpoint, allowUnencryptedNone: Bool = false) throws {
+        guard endpoint.kind == .vnc else { throw DesktopError.unsupportedProtocol }
+        guard allowUnencryptedNone else { throw DesktopError.unencryptedNotAllowed }
+        connection = NWConnection(host: NWEndpoint.Host(endpoint.host),
+                                  port: NWEndpoint.Port(rawValue: endpoint.port)!, using: .tcp)
+        encrypted = false
+    }
+
+    deinit { close() }
+
+    public func close() {
+        state.withLock {
+            closed = true
+            dimensions = nil
+        }
+        connection.cancel()
+        waiter.withLock { active }?.wake()
+    }
+
+    public func connect() throws -> String {
+        try state.withLock {
+            guard !started, !closed else { throw DesktopError.invalidState }
+            started = true
+            connection.start(queue: DispatchQueue(label: "MacXterm.VNC"))
+        }
+        let password = tlsPassword
+        tlsPassword = nil
+        do {
+            let banner = Data("RFB 003.008\n".utf8)
+            let first = try read(12)
+            guard first == banner else {
+                // A TLS-first handshake on an unencrypted port fails during receive;
+                // after the TLS security barrier, a non-RFB peer is a protocol error.
+                if encrypted && pending.isEmpty { throw DesktopError.tlsFailed }
+                throw DesktopError.unsupportedProtocol
+            }
+            try write(Array(banner))
+            let count = Int(try number(UInt8.self))
+            guard count > 0 else { throw DesktopError.rejected }
+            let securityType: UInt8 = password == nil ? 1 : 2
+            guard try read(count).contains(securityType) else { throw DesktopError.authenticationRequired }
+            try write([securityType])
+            if let password {
+                let challenge = try read(16)
+                let response = try VNCAuthentication.response(challenge: challenge, password: password())
+                try write(response)
+                guard try number(UInt32.self) == 0 else { throw DesktopError.authenticationFailed }
+            } else {
+                guard try number(UInt32.self) == 0 else { throw DesktopError.rejected }
+            }
+            let width = Int(try number(UInt16.self))
+            let height = Int(try number(UInt16.self))
+            guard width > 0, height > 0, width * height <= 16_777_216 else { throw DesktopError.invalidFrame }
+            _ = try read(16)
+            let length = Int(try number(UInt32.self))
+            guard length <= 65536 else { throw DesktopError.invalidFrame }
+            let name = String(decoding: try read(length), as: UTF8.self)
+            // Little-endian true color, channel shifts 0/8/16 yield RGBX in memory.
+            try write([0,0,0,0, 32,24,0,1, 0,255,0,255,0,255, 0,8,16,0,0,0])
+            try write([2,0,0,1, 0,0,0,0])
+
+            frame = VNCFrame(width: width, height: height, rgba: Data(count: width * height * 4))
+            try state.withLock {
+                guard !closed else { throw DesktopError.closed }
+                dimensions = (width, height)
+            }
+            return name
+        } catch {
+            close()
+            throw error
+        }
+    }
+
+    public func nextFrame() throws -> VNCFrame {
+        guard let (width, height) = state.withLock({ dimensions }) else { throw DesktopError.invalidState }
+        do {
+            let isIncremental = incremental
+            try write([3, isIncremental ? 1 : 0, 0,0,0,0] + UInt16(width).wire + UInt16(height).wire)
+            while true {
+                let type = try read(1, idle: incremental)[0]
+                switch type {
+                case 0:
+                    _ = try read(1)
+                    let count = try number(UInt16.self)
+                    guard count <= 4096 else { throw DesktopError.invalidFrame }
+                    for _ in 0..<count { try update(width: width, height: height) }
+                    incremental = true
+                    return frame!
+                case 2: continue
+                case 3:
+                    _ = try read(3)
+                    let size = Int(try number(UInt32.self))
+                    guard size <= 1_048_576 else { throw DesktopError.invalidFrame }
+                    _ = try read(size)
+                default: throw DesktopError.unsupportedProtocol
+                }
+            }
+        } catch {
+            close()
+            throw error
+        }
+    }
+
+    private func update(width: Int, height: Int) throws {
+        let x = Int(try number(UInt16.self))
+        let y = Int(try number(UInt16.self))
+        let w = Int(try number(UInt16.self))
+        let h = Int(try number(UInt16.self))
+        guard try number(UInt32.self) == 0 else { throw DesktopError.unsupportedEncoding }
+        guard w > 0, h > 0, x + w <= width, y + h <= height else { throw DesktopError.invalidFrame }
+        var pixels = try read(w * h * 4)
+        pixels.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            for i in stride(from: 3, to: bytes.count, by: 4) { bytes[i] = 255 }
+        }
+        for row in 0..<h {
+            let start = ((y + row) * width + x) * 4
+            let offset = row * w * 4
+            frame!.rgba.replaceSubrange(start..<(start + w * 4), with: pixels[offset..<(offset + w * 4)])
+        }
+    }
+
+    public func sendKey(_ keysym: UInt32, down: Bool) throws {
+        guard state.withLock({ dimensions != nil }) else { throw DesktopError.invalidState }
+        try write([4, down ? 1 : 0, 0,0] + keysym.wire)
+    }
+
+    public func sendPointer(x: Int, y: Int, buttons: UInt8) throws {
+        guard let (w, h) = state.withLock({ dimensions }) else { throw DesktopError.invalidState }
+        try write([5, buttons] + UInt16(min(w - 1, max(0, x))).wire + UInt16(min(h - 1, max(0, y))).wire)
+    }
+
+    private func number<T: FixedWidthInteger>(_ type: T.Type) throws -> T {
+        try read(MemoryLayout<T>.size).reduce(0) { ($0 << 8) | T($1) }
+    }
+
+    private func read(_ size: Int, idle: Bool = false) throws -> Data {
+        var result = Data()
+        result.reserveCapacity(size)
+        while result.count < size {
+            if pending.isEmpty {
+                let response = Reply()
+                waiter.withLock { active = response }
+                defer { waiter.withLock { active = nil } }
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, error in
+                    response.finish(data, error)
+                }
+                pending = try response.wait(idle: idle)
+                guard !pending.isEmpty else { throw DesktopError.closed }
+            }
+            let count = min(size - result.count, pending.count)
+            result.append(pending.prefix(count))
+            pending.removeFirst(count)
+        }
+        return result
+    }
+
+    private func write(_ bytes: [UInt8]) throws {
+        let response = Reply()
+        connection.send(content: Data(bytes), completion: .contentProcessed { response.finish(nil, $0) })
+        do { _ = try response.wait() } catch { close(); throw error }
+    }
+
+    private final class Reply: @unchecked Sendable {
+        private let lock = NSLock()
+        private let done = DispatchSemaphore(value: 0)
+        private var data: Data?
+        private var error: NWError?
+        private var closed = false
+
+        func finish(_ data: Data?, _ error: NWError?) {
+            lock.withLock { guard !closed else { return }; self.data = data; self.error = error; closed = true }
+            done.signal()
+        }
+
+        func wake() {
+            lock.withLock { guard !closed else { return }; self.error = .posix(.ECANCELED); closed = true }
+            done.signal()
+        }
+
+        func wait(idle: Bool = false) throws -> Data {
+            guard done.wait(timeout: idle ? .distantFuture : .now() + 10) == .success else {
+                lock.withLock { closed = true }
+                throw DesktopError.timeout
+            }
+            return try lock.withLock {
+                if error == .posix(.ECANCELED) { throw DesktopError.closed }
+                if case .tls? = error { throw DesktopError.tlsFailed }
+                if let error { throw error }
+                return data ?? Data()
+            }
+        }
+    }
+}

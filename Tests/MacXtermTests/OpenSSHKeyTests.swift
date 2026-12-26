@@ -1,5 +1,6 @@
 import XCTest
 import Crypto
+import NIOSSH
 @testable import MacXterm
 
 final class OpenSSHKeyTests: XCTestCase {

@@ -26,7 +26,11 @@ let package = Package(
         ),
         .testTarget(
             name: "MacXtermTests",
-            dependencies: ["MacXterm"],
+            dependencies: [
+                "MacXterm",
+                .product(name: "NIOSSH", package: "swift-nio-ssh"),
+                .product(name: "Crypto", package: "swift-crypto")
+            ],
             path: "Tests/MacXtermTests"
         )
     ]

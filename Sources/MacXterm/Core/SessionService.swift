@@ -208,6 +208,38 @@ public struct SessionService {
         return SSHConfig(host: session.conn.host, port: port, user: user, authMethod: auth)
     }
 
+    // Remote desktop credentials are keyed by the exact path, never a display-name match.
+    public func desktopEndpoint(for path: SessionPath) throws -> DesktopEndpoint {
+        guard let session = store.sessions[path.key], let code = session.kind.bookmarkTypeCode,
+              session.kind == .rdp || session.kind == .vnc else { throw DesktopError.invalidBookmark }
+        let conn = session.conn
+        if conn.port == 0, let raw = session.rawBookmark {
+            _ = try DesktopEndpoint(bookmark: BookmarkRecord.decode(raw).get())
+        }
+        let fields = ["", conn.host, conn.port == 0 ? "" : String(conn.port), conn.user ?? ""]
+        return try DesktopEndpoint(bookmark: BookmarkRecord(typeCode: code, fields: fields, tailGroups: []))
+    }
+
+    public func startRDP(for path: SessionPath, credentials: CredentialStore,
+                         executable: URL? = RDPClient.installedClient()) throws -> RDPClient {
+        try RDPClient(endpoint: desktopEndpoint(for: path), executable: executable) {
+            guard let password = try credentials.secret(kind: .password, forSession: path.key) else {
+                throw DesktopError.authenticationRequired
+            }
+            return password
+        }
+    }
+
+    public func secureVNC(for path: SessionPath, credentials: CredentialStore,
+                          trustedRootDER: Data? = nil) throws -> VNCClient {
+        try VNCClient(endpoint: desktopEndpoint(for: path), trustedRootDER: trustedRootDER) {
+            guard let password = try credentials.secret(kind: .password, forSession: path.key) else {
+                throw DesktopError.authenticationRequired
+            }
+            return password
+        }
+    }
+
     /// 删除会话及其全部凭据（防止删除后钥匙串残留）。
     @discardableResult
     public mutating func removeSession(_ ident: String, credentials: CredentialStore? = nil) throws -> Bool {

@@ -87,7 +87,7 @@ final class SessionServiceTests: XCTestCase {
         // “重启”后的新实例
         let loaded = try SessionStore.load(from: tsvURL).get()
         XCTAssertTrue(loaded.1.isEmpty)
-        var restarted = SessionService(store: loaded.0)
+        let restarted = SessionService(store: loaded.0)
         XCTAssertEqual(restarted.store.list().count, 1)
         let s = try XCTUnwrap(restarted.store.list().first)
         XCTAssertEqual(s.name, "Demo")

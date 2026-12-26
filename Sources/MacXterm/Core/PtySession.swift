@@ -2,187 +2,214 @@ import Foundation
 import Darwin
 import AppKit
 
-/// macOS 原生 PTY 会话：forkpty/exec。
-/// 读输出、写输入在主线程外完成，回调派发到主线程；退出时回收子进程。
-/// 提供窗口尺寸同步（TIOCSWINSZ → SIGWINCH）与系统剪贴板读写（NSPasteboard）。
 public final class PtySession {
-    public private(set) var isRunning = false
-    public var onOutput: ((Data) -> Void)?
-    public var onExit: (() -> Void)?
+    private final class Master {
+        let fd: Int32
+        init(_ fd: Int32) { self.fd = fd }
+        deinit { Darwin.close(fd) }
+    }
 
-    private var masterFD: Int32 = -1
-    private var childPID: pid_t = -1
+    private let queue = DispatchQueue(label: "macxterm.pty", qos: .userInitiated)
+    private let queueKey = DispatchSpecificKey<Void>()
+    private var master: Master?
+    private var childPID: pid_t?
     private var readSource: DispatchSourceRead?
-    private let queue = DispatchQueue(label: "macxterm.pty.read", qos: .userInitiated)
-    private let waitQueue = DispatchQueue(label: "macxterm.pty.wait", qos: .userInitiated)
-    private let stateLock = NSLock()
-    private var exitNotified = false
+    private var writeSource: DispatchSourceWrite?
+    private var processSource: DispatchSourceProcess?
+    private var pending = Data()
+    private var outputHandler: ((Data) -> Void)?
+    private var exitHandler: (() -> Void)?
 
-    public init() {}
+    public var processIdentifier: pid_t? { synchronized { childPID } }
+    public var isRunning: Bool { processIdentifier != nil }
+    public var onOutput: ((Data) -> Void)? {
+        get { synchronized { outputHandler } }
+        set { synchronized { outputHandler = newValue } }
+    }
+    public var onExit: (() -> Void)? {
+        get { synchronized { exitHandler } }
+        set { synchronized { exitHandler = newValue } }
+    }
 
+    public init() { queue.setSpecific(key: queueKey, value: ()) }
     deinit { terminate() }
 
-    /// 启动 shell（默认 $SHELL，回退 /bin/zsh）。
+    private func synchronized<T>(_ body: () -> T) -> T {
+        // The last reference can be released inside a source handler.
+        if DispatchQueue.getSpecific(key: queueKey) != nil { return body() }
+        return queue.sync(execute: body)
+    }
+
     public func start(cols: UInt16 = 120, rows: UInt16 = 32, command: String? = nil) -> Bool {
-        guard masterFD < 0 else { return false }
-
-        var master: Int32 = -1
-        var name = [CChar](repeating: 0, count: 128)
-        var ws = winsize(ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0)
-
-        // forkpty 内部完成 openpty + fork + setsid + TIOCSCTTY + dup2 slave 到 stdio；
-        // 子进程侧返回 0，父进程侧返回子进程 PID。
-        let pid = forkpty(&master, &name, nil, &ws)
-        guard pid >= 0 else { return false }
-        masterFD = master
-
-        if pid == 0 {
-            // 子进程：exec shell（默认 $SHELL，回退 /bin/zsh）
-            let shell = command ?? ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-            // 给孩子进程设置终端能力，否则 vim/top 等全屏程序会因 TERM=dumb 退化为无语义屏幕。
-            if let term = getenv("TERM"), strcmp(term, "dumb") == 0 {
-                setenv("TERM", "xterm-256color", 1)
-            } else if getenv("TERM") == nil {
-                setenv("TERM", "xterm-256color", 1)
+        synchronized {
+            guard childPID == nil else { return false }
+            var environment = ProcessInfo.processInfo.environment
+            let shell = command ?? environment["SHELL"] ?? "/bin/zsh"
+            if environment["TERM"] == nil || environment["TERM"] == "dumb" {
+                environment["TERM"] = "xterm-256color"
             }
-            if getenv("COLORTERM") == nil {
-                setenv("COLORTERM", "truecolor", 1)
+            if environment["COLORTERM"] == nil { environment["COLORTERM"] = "truecolor" }
+            // Avoid Foundation and heap allocation in the forked child before exec.
+            let argv = [strdup("-" + (shell as NSString).lastPathComponent), nil]
+            let env = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+            defer {
+                argv.forEach { free($0) }
+                env.forEach { free($0) }
             }
-            // exec 时以 "-" 开头作为 login shell（argv[0] 设为 "-shell"）
-            let argv0 = "-" + (shell as NSString).lastPathComponent
-            let argv: [UnsafeMutablePointer<CChar>?] = [strdup(argv0), nil]
-            execv(shell, argv)
-            _exit(127)
-        } else {
-            childPID = pid
-            exitNotified = false
-            isRunning = true
-            startReading()
-            let pid = pid
-            // waitpid 必须放在独立线程：不能占用读源所在的串行队列，否则读事件永远得不到执行。
-            waitQueue.async { [weak self] in
-                var status: Int32 = 0
-                while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
-                DispatchQueue.main.async {
-                    self?.markExited()
+            var fd: Int32 = -1
+            var ws = winsize(ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0)
+            let pid = shell.withCString { path in
+                argv.withUnsafeBufferPointer { args in
+                    env.withUnsafeBufferPointer { variables in
+                        let result = forkpty(&fd, nil, nil, &ws)
+                        if result == 0 {
+                            execve(path, args.baseAddress!, variables.baseAddress!)
+                            _exit(127)
+                        }
+                        return result
+                    }
                 }
             }
+            guard pid > 0 else { return false }
+            let device = Master(fd)
+            childPID = pid
+            master = device
+            guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else {
+                kill(pid, SIGKILL)
+                _ = reap(pid, options: 0)
+                master = nil
+                return false
+            }
+            let reader = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+            reader.setEventHandler { [weak self] in
+                guard let self, self.master === device else { return }
+                self.readOutput(device)
+            }
+            // Dispatch must unregister both sources before the descriptor can be reused.
+            reader.setCancelHandler { withExtendedLifetime(device) {} }
+            readSource = reader
+            reader.resume()
+            let watcher = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: queue)
+            watcher.setEventHandler { [weak self] in
+                guard let self, self.master === device, self.reap(pid, options: 0) else { return }
+                self.finish(device)
+            }
+            processSource = watcher
+            watcher.resume()
+            if reap(pid, options: WNOHANG) { finish(device) }
             return true
         }
     }
 
-    private func startReading() {
-        let source = DispatchSource.makeReadSource(fileDescriptor: masterFD, queue: queue)
-        source.setEventHandler { [weak self] in
-            guard let self = self else { return }
-            var buf = [UInt8](repeating: 0, count: 8192)
-            let n = buf.withUnsafeMutableBytes { raw -> Int in
-                Darwin.read(self.masterFD, raw.baseAddress, raw.count)
-            }
-            if n <= 0 {
-                source.cancel()
+    private func readOutput(_ device: Master, limit: Int = 1) {
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        var remaining = limit
+        while remaining > 0 {
+            let count = Darwin.read(device.fd, &buffer, buffer.count)
+            if count < 0 && errno == EINTR { continue }
+            if count < 0 && errno == EAGAIN { return }
+            guard count > 0 else {
+                readSource?.cancel()
+                readSource = nil
                 return
             }
-            let data = Data(buf[..<n])
-            DispatchQueue.main.async { self.onOutput?(data) }
-        }
-        source.resume()
-        readSource = source
-    }
-
-    /// 只触发一次退出回调（读源取消与 waitpid 可能先后到达）。
-    private func markExited() {
-        stateLock.lock()
-        let already = exitNotified
-        exitNotified = true
-        stateLock.unlock()
-        guard !already else { return }
-        isRunning = false
-        if readSource != nil {
-            readSource?.cancel()
-            readSource = nil
-        }
-        if masterFD >= 0 {
-            close(masterFD)
-            masterFD = -1
-        }
-        onExit?()
-    }
-
-    /// 向 PTY 写输入（UTF-8）。
-    public func write(_ text: String) {
-        guard isRunning else { return }
-        let data = text.data(using: .utf8) ?? Data()
-        data.withUnsafeBytes { raw -> Void in
-            var offset = 0
-            while offset < raw.count {
-                let n = Darwin.write(masterFD, raw.baseAddress!.advanced(by: offset), raw.count - offset)
-                if n <= 0 { break }
-                offset += n
+            if let handler = outputHandler {
+                let data = Data(buffer.prefix(count))
+                DispatchQueue.main.async { handler(data) }
             }
+            remaining -= count
         }
     }
 
-    /// 调整窗口大小。内核会向前台进程组发送 SIGWINCH，程序可据此重绘。
-    public func resize(cols: UInt16, rows: UInt16) {
-        guard masterFD >= 0, cols > 0, rows > 0 else { return }
-        var ws = winsize(ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0)
-        _ = ioctl(masterFD, TIOCSWINSZ, &ws)
+    public func write(_ text: String) {
+        synchronized {
+            guard let master else { return }
+            pending.append(contentsOf: text.utf8)
+            if writeSource == nil { flush(master) }
+        }
     }
 
-    // MARK: - 剪贴板（NSPasteboard）
+    private func flush(_ device: Master) {
+        while !pending.isEmpty {
+            let n = pending.withUnsafeBytes { Darwin.write(device.fd, $0.baseAddress, $0.count) }
+            if n < 0 && errno == EINTR { continue }
+            if n < 0 && errno == EAGAIN {
+                guard writeSource == nil else { return }
+                let writer = DispatchSource.makeWriteSource(fileDescriptor: device.fd, queue: queue)
+                writer.setEventHandler { [weak self] in
+                    guard let self, self.master === device else { return }
+                    self.flush(device)
+                }
+                writer.setCancelHandler { withExtendedLifetime(device) {} }
+                writeSource = writer
+                writer.resume()
+                return
+            }
+            guard n > 0 else { pending.removeAll(); break }
+            pending.removeFirst(n)
+        }
+        writeSource?.cancel()
+        writeSource = nil
+    }
 
-    /// 读取系统剪贴板纯文本；没有文本时返回 nil。
+    public func resize(cols: UInt16, rows: UInt16) {
+        synchronized {
+            guard let master, cols > 0, rows > 0 else { return }
+            var ws = winsize(ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0)
+            _ = ioctl(master.fd, TIOCSWINSZ, &ws)
+        }
+    }
+
     public static func clipboardText() -> String? {
         NSPasteboard.general.string(forType: .string)
     }
 
-    /// 把文本写入系统剪贴板。
     public static func setClipboardText(_ text: String) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
     }
 
-    /// 读取系统剪贴板纯文本（实例方法，便于 UI 通过会话对象访问）。
-    public func clipboardText() -> String? {
-        Self.clipboardText()
+    public func clipboardText() -> String? { Self.clipboardText() }
+    public func copyToClipboard(_ text: String) { Self.setClipboardText(text) }
+
+    private func reap(_ pid: pid_t, options: Int32) -> Bool {
+        var status: Int32 = 0
+        var result: pid_t
+        repeat { result = waitpid(pid, &status, options) } while result < 0 && errno == EINTR
+        guard result == pid || (result < 0 && errno == ECHILD) else { return false }
+        childPID = nil
+        return true
     }
 
-    /// 把文本写入系统剪贴板（实例方法）。
-    public func copyToClipboard(_ text: String) {
-        Self.setClipboardText(text)
-    }
-
-    /// 终止会话（先 SIGTERM，必要时 SIGKILL）。
-    public func terminate() {
-        guard isRunning || childPID > 0 else { return }
-        let pid = childPID
-        if pid > 0 {
-            kill(pid, SIGTERM)
-            // waitQueue 上的 waitpid 负责回收；这里稍等片刻，没退出则升级 SIGKILL。
-            var status: Int32 = 0
-            var reaped = false
-            for _ in 0..<10 {
-                if waitpid(pid, &status, WNOHANG) == pid { reaped = true; break }
-                usleep(20_000)
-            }
-            if !reaped { kill(pid, SIGKILL) }
-        }
+    private func finish(_ device: Master) {
+        readOutput(device, limit: 65536)
+        processSource?.cancel()
+        processSource = nil
         readSource?.cancel()
         readSource = nil
-        stateLock.lock()
-        let already = exitNotified
-        exitNotified = true
-        stateLock.unlock()
-        if masterFD >= 0 {
-            close(masterFD)
-            masterFD = -1
-        }
-        isRunning = false
-        childPID = -1
-        if !already {
-            DispatchQueue.main.async { [weak self] in self?.onExit?() }
+        writeSource?.cancel()
+        writeSource = nil
+        pending = Data()
+        master = nil
+        if let handler = exitHandler { DispatchQueue.main.async { handler() } }
+    }
+
+    public func terminate() {
+        synchronized {
+            guard let pid = childPID, let master else { return }
+            if !reap(pid, options: WNOHANG) {
+                kill(pid, SIGTERM)
+                for _ in 0..<10 {
+                    if reap(pid, options: WNOHANG) { break }
+                    usleep(20_000)
+                }
+                if childPID != nil {
+                    kill(pid, SIGKILL)
+                    guard reap(pid, options: 0) else { return }
+                }
+            }
+            finish(master)
         }
     }
 }
