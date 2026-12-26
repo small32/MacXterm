@@ -184,7 +184,8 @@ private func gbkDecode(_ bytes: [UInt8]) -> String {
                 scalars.append(UnicodeScalar(b2))
                 i += 2
             } else {
-                scalars.append(UnicodeScalar(0xFFFD))
+                let replacement: Unicode.Scalar = "\u{FFFD}"
+                scalars.append(replacement)
                 i += 1
             }
         } else {

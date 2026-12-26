@@ -14,7 +14,8 @@ final class IniDocumentTests: XCTestCase {
         let withBOM = "\u{FEFF}" + text
         let doc = IniDocument.parse(data: withBOM.data(using: .utf8)!)
         XCTAssertTrue(doc.hasBOM)
-        XCTAssertEqual(String(data: Data(doc.encode()), encoding: .utf8), withBOM)
+        // String(data:encoding:.utf8) 会吞掉 BOM，用 String(decoding:as:) 校验字节保真。
+        XCTAssertEqual(String(decoding: doc.encode(), as: UTF8.self), withBOM)
     }
 
     func testEntriesInSection() {

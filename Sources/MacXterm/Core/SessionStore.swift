@@ -109,13 +109,13 @@ public struct SessionStore: Equatable, Hashable {
         out += "settings\tbash\tdark\t0\n"
         for s in list() {
             let cols = [
-                escape(s.path.key),
-                escape(s.name),
+                Self.escape(s.path.key),
+                Self.escape(s.name),
                 s.kind.rawValue,
-                escape(s.conn.host),
+                Self.escape(s.conn.host),
                 String(s.conn.port),
-                s.conn.user.map(escape) ?? "-",
-                s.group.map(escape) ?? "-",
+                s.conn.user.map(Self.escape) ?? "-",
+                s.group.map(Self.escape) ?? "-",
                 Self.encodeOptions(s.options)
             ]
             out += cols.joined(separator: "\t") + "\n"

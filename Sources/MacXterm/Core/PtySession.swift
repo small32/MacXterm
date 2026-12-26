@@ -1,8 +1,8 @@
 import Foundation
 import Darwin
 
-/// macOS 原生 PTY 会话：posix_openpt + grantpt + unlockpt + fork/exec。
-/// 通过文件句柄读写，主线程可读输出、写输入；退出时回收子进程。
+/// macOS 原生 PTY 会话：forkpty/exec。
+/// 读输出、写输入在主线程外完成，回调派发到主线程；退出时回收子进程。
 public final class PtySession {
     public private(set) var isRunning = false
     public var onOutput: ((Data) -> Void)?
@@ -11,7 +11,10 @@ public final class PtySession {
     private var masterFD: Int32 = -1
     private var childPID: pid_t = -1
     private var readSource: DispatchSourceRead?
-    private let queue = DispatchQueue(label: "macxterm.pty", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "macxterm.pty.read", qos: .userInitiated)
+    private let waitQueue = DispatchQueue(label: "macxterm.pty.wait", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var exitNotified = false
 
     public init() {}
 
@@ -22,54 +25,35 @@ public final class PtySession {
         guard masterFD < 0 else { return false }
 
         var master: Int32 = -1
-        var slave: Int32 = -1
-        let openResult = openpty(&master, &slave, nil, nil, nil)
-        guard openResult == 0 else { return false }
+        var name = [CChar](repeating: 0, count: 128)
+        var ws = winsize(ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0)
+
+        // forkpty 内部完成 openpty + fork + setsid + TIOCSCTTY + dup2 slave 到 stdio；
+        // 子进程侧返回 0，父进程侧返回子进程 PID。
+        let pid = forkpty(&master, &name, nil, &ws)
+        guard pid >= 0 else { return false }
         masterFD = master
 
-        // 设置窗口大小
-        var ws = winsize(ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0)
-        _ = ioctl(slave, TIOCSWINSZ, &ws)
-
-        let pid = fork()
         if pid == 0 {
-            // 子进程：成为会话leader，绑定 slave 到 stdio，exec shell
-            setsid()
-            _ = ioctl(slave, TIOCSCTTY, 0)
-            dup2(slave, STDIN_FILENO)
-            dup2(slave, STDOUT_FILENO)
-            dup2(slave, STDERR_FILENO)
-            close(master)
-            if slave > STDERR_FILENO { close(slave) }
-
+            // 子进程：exec shell（默认 $SHELL，回退 /bin/zsh）
             let shell = command ?? ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
             // exec 时以 "-" 开头作为 login shell（argv[0] 设为 "-shell"）
             let argv0 = "-" + (shell as NSString).lastPathComponent
-            let argv: [UnsafeMutablePointer<CChar>?] = [
-                strdup(argv0), nil
-            ]
-            defer { argv.forEach { free($0) } }
-            execvp(shell, argv)
-            _ = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            let argv: [UnsafeMutablePointer<CChar>?] = [strdup(argv0), nil]
+            execv(shell, argv)
             _exit(127)
-        } else if pid < 0 {
-            close(master)
-            close(slave)
-            masterFD = -1
-            return false
         } else {
             childPID = pid
-            close(slave)
+            exitNotified = false
             isRunning = true
             startReading()
-            // 监测子进程退出
-            queue.async { [weak self] in
-                guard let self = self else { return }
+            let pid = pid
+            // waitpid 必须放在独立线程：不能占用读源所在的串行队列，否则读事件永远得不到执行。
+            waitQueue.async { [weak self] in
                 var status: Int32 = 0
-                _ = waitpid(self.childPID, &status, 0)
+                while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
                 DispatchQueue.main.async {
-                    self.isRunning = false
-                    self.onExit?()
+                    self?.markExited()
                 }
             }
             return true
@@ -91,19 +75,40 @@ public final class PtySession {
             let data = Data(buf[..<n])
             DispatchQueue.main.async { self.onOutput?(data) }
         }
-        source.setCancelHandler { [weak self] in
-            DispatchQueue.main.async { self?.onExit?() }
-        }
         source.resume()
         readSource = source
+    }
+
+    /// 只触发一次退出回调（读源取消与 waitpid 可能先后到达）。
+    private func markExited() {
+        stateLock.lock()
+        let already = exitNotified
+        exitNotified = true
+        stateLock.unlock()
+        guard !already else { return }
+        isRunning = false
+        if readSource != nil {
+            readSource?.cancel()
+            readSource = nil
+        }
+        if masterFD >= 0 {
+            close(masterFD)
+            masterFD = -1
+        }
+        onExit?()
     }
 
     /// 向 PTY 写输入（UTF-8）。
     public func write(_ text: String) {
         guard isRunning else { return }
         let data = text.data(using: .utf8) ?? Data()
-        data.withUnsafeBytes { raw in
-            _ = Darwin.write(masterFD, raw.baseAddress, raw.count)
+        data.withUnsafeBytes { raw -> Void in
+            var offset = 0
+            while offset < raw.count {
+                let n = Darwin.write(masterFD, raw.baseAddress!.advanced(by: offset), raw.count - offset)
+                if n <= 0 { break }
+                offset += n
+            }
         }
     }
 
@@ -117,17 +122,32 @@ public final class PtySession {
     /// 终止会话（先 SIGTERM，必要时 SIGKILL）。
     public func terminate() {
         guard isRunning || childPID > 0 else { return }
-        if childPID > 0 {
-            kill(childPID, SIGTERM)
-            _ = waitpid(childPID, nil, WNOHANG)
+        let pid = childPID
+        if pid > 0 {
+            kill(pid, SIGTERM)
+            // waitQueue 上的 waitpid 负责回收；这里稍等片刻，没退出则升级 SIGKILL。
+            var status: Int32 = 0
+            var reaped = false
+            for _ in 0..<10 {
+                if waitpid(pid, &status, WNOHANG) == pid { reaped = true; break }
+                usleep(20_000)
+            }
+            if !reaped { kill(pid, SIGKILL) }
         }
         readSource?.cancel()
         readSource = nil
+        stateLock.lock()
+        let already = exitNotified
+        exitNotified = true
+        stateLock.unlock()
         if masterFD >= 0 {
             close(masterFD)
             masterFD = -1
         }
         isRunning = false
         childPID = -1
+        if !already {
+            DispatchQueue.main.async { [weak self] in self?.onExit?() }
+        }
     }
 }

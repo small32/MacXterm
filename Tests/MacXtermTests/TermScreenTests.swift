@@ -16,7 +16,8 @@ final class TermScreenTests: XCTestCase {
         screen.feed("\u{1B}[2D") // CSI 2D 左移两格
         XCTAssertEqual(screen.cursorX, 1)
         screen.feed("X")
-        XCTAssertEqual(screen.plainText.first?.contains("aXc"), true)
+        let firstLine = screen.plainText.split(separator: "\n", omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        XCTAssertTrue(firstLine.contains("aXc"))
     }
 
     func testClearScreen() {

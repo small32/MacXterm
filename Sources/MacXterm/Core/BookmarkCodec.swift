@@ -57,22 +57,14 @@ public struct BookmarkRecord: Equatable, Hashable {
     public static func decode(_ s: String) -> Result<BookmarkRecord, CodecError> {
         guard s.hasPrefix("#") else { return .failure(.invalidPrefix) }
         let parts = s.split(separator: "#", omittingEmptySubsequences: false).map(String.init)
-        // parts[0] == ""；parts[1] 类型码；parts[2] 子码；parts[3] 字段串；
-        // 其余为尾部组
-        guard parts.count >= 4 else { return .failure(.tooFewGroups) }
+        // parts[0] == ""（开头的 #）；parts[1] 类型码；parts[2] 字段串（%分隔）；
+        // parts[3...] 为尾部组（字体、标志、备注、尾）
+        guard parts.count >= 3 else { return .failure(.tooFewGroups) }
         guard let code = Int(parts[1]), code > 0 else { return .failure(.badTypeCode) }
 
-        let fieldString = parts[3]
-        let fields = fieldString.split(separator: "%", omittingEmptySubsequences: false).map(String.init)
-        // 子码单独成组时（parts[2]），把它作为 f[0] 插入
-        var allFields = fields
-        if allFields.first == nil || allFields[0].isEmpty {
-            allFields[0] = parts[2]
-        }
-        // 有些串中 f[0] 就是子码且与 parts[2] 相同，无需处理
-
-        let tail = Array(parts.dropFirst(4))
-        return .success(BookmarkRecord(typeCode: code, fields: allFields, tailGroups: tail))
+        let fields = parts[2].split(separator: "%", omittingEmptySubsequences: false).map(String.init)
+        let tail = Array(parts.dropFirst(3))
+        return .success(BookmarkRecord(typeCode: code, fields: fields, tailGroups: tail))
     }
 
     public func encode() -> String {

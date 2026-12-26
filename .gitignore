@@ -5,6 +5,10 @@ target/
 bin/
 obj/
 
+# SwiftPM 构建产物
+.build/
+.swiftpm/
+
 # 编辑器 / 系统
 .DS_Store
 *.swp

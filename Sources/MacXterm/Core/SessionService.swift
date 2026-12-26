@@ -3,6 +3,8 @@ import Foundation
 /// 会话业务服务：导入、导出、树构建，供 UI 调用。
 public struct SessionService {
     public var store: SessionStore
+    /// 最近一次导入的源 INI 原文：无显式模板时以它为模板导出，保留其他节。
+    public var sourceTemplate: Data?
 
     public init(store: SessionStore = SessionStore()) {
         self.store = store
@@ -15,6 +17,7 @@ public struct SessionService {
     public mutating func importINI(path: URL) throws -> Int {
         let data = try Data(contentsOf: path)
         let doc = IniDocument.parse(data: data)
+        sourceTemplate = data
         var imported = 0
         for (key, value) in doc.entries(in: "Bookmarks") {
             guard case .success(let rec) = BookmarkRecord.decode(value),
@@ -57,7 +60,7 @@ public struct SessionService {
     public func bookmark(for session: Session) -> BookmarkRecord? {
         var rec: BookmarkRecord
         if let raw = session.rawBookmark,
-           case .success(var decoded) = BookmarkRecord.decode(raw),
+           case .success(let decoded) = BookmarkRecord.decode(raw),
            decoded.kind == session.kind {
             rec = decoded
         } else {
@@ -85,7 +88,7 @@ public struct SessionService {
         return key.isEmpty ? s.name : key
     }
 
-    /// 导出为 INI 字节：有模板时只替换 [Bookmarks]，否则新建。
+    /// 导出为 INI 字节：显式模板优先；否则用导入源 INI；都没有才新建。
     public func exportINI(template: URL? = nil) throws -> (data: Data, count: Int) {
         var entries: [(key: String, value: String)] = []
         for s in store.list() {
@@ -97,6 +100,10 @@ public struct SessionService {
         let doc: IniDocument
         if let tpl = template {
             var d = IniDocument.parse(data: try Data(contentsOf: tpl))
+            d.replace(section: "Bookmarks", with: entries)
+            doc = d
+        } else if let src = sourceTemplate {
+            var d = IniDocument.parse(data: src)
             d.replace(section: "Bookmarks", with: entries)
             doc = d
         } else {

@@ -23,7 +23,7 @@ func main() {
             print("主机: \(r.host ?? "-")")
             print("端口: \(r.port.map(String.init) ?? "-")")
             print("用户: \(r.user ?? "-")")
-            print("代理端口: \(r.proxyPort)")
+            print("代理端口: \(r.proxyPort.map(String.init) ?? "-")")
             print("字段数: \(r.fields.count)")
             assert(r.encode() == value, "往返自检失败")
         case .failure(let e):

@@ -8,6 +8,11 @@ public final class TermScreen {
         public var fg: UInt8 = 16   // 0..15 调色板；16 = 默认
         public var bg: UInt8 = 16
         public init() {}
+        public init(ch: Character, fg: UInt8 = 16, bg: UInt8 = 16) {
+            self.ch = ch
+            self.fg = fg
+            self.bg = bg
+        }
     }
 
     public private(set) var cols: Int
@@ -227,7 +232,7 @@ public final class TermScreen {
     public var plainText: String {
         var out = ""
         for (i, line) in lines.enumerated() {
-            let text = line.map { $0.ch }.joined().trimmingTrailingWhitespace
+            let text = String(line.map { $0.ch }).trimmingTrailingWhitespace
             if !text.isEmpty || i == cursorY {
                 out += text + "\n"
             }
