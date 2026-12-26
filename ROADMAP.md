@@ -66,6 +66,8 @@
 
 **验收**：`RemoteSftpClient` 不再抛"待接入"；本地侧 `LocalSftpClient` 回归测试仍通过。
 
+**状态：已完成**。基于 P1 的 SSH 连接打开 `sftp` 子系统，自己实现了 SFTP v3 协议（`Sources/MacXterm/Core/SFTP/`）；`listDirectory` / `download` / `upload` / `createDirectory` / `remove` / `rename` 均可用，32KB 分块传输并上报进度。已用临时本地 sshd + 真实 `sftp-server` 做端到端验证（连接、列目录、200KB 上传/下载逐字节一致、空文件、重命名、删除、错误路径）。未覆盖：断点续传、大文件超时重试、符号链接解析。
+
 ---
 
 ## P3：终端交互完善
