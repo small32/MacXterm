@@ -1,8 +1,18 @@
+import AppKit
 import Foundation
 
-/// MacXterm — macOS 原生终端（Swift）。
-/// 当前阶段：功能代码优先；界面由用户在 macOS 上补充。
+private var guiDelegate: MXAppDelegate?
+
+@MainActor
 func main() {
+    if CommandLine.arguments.count == 1 {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        guiDelegate = MXAppDelegate()
+        app.delegate = guiDelegate
+        app.run()
+        return
+    }
     let args = CommandLine.arguments
     let cmd = args.count > 1 ? args[1] : "help"
 
@@ -108,10 +118,19 @@ func main() {
         } else {
             print("未找到会话: \(args[2])")
         }
+    case "rdp":
+        guard args.count == 3 else {
+            print("用法: MacXterm rdp <完整会话路径>")
+            exit(2)
+        }
+        // NSAlert 的嵌套事件循环可能提前停止 Swift 异步入口，RDP 命令由 AppKit 驱动到进程结束。
+        Task { @MainActor in exit(await runRDP(for: SessionPath.parse(args[2]))) }
+        NSApplication.shared.run()
+        exit(1)
     case "credential":
         handleCredential(args)
     default:
-        print("用法: MacXterm <about|decode VALUE|import INI|export OUT [--template INI]|list|recent [N]|touch IDENT|credential set-password|set-passphrase|delete|status IDENT>")
+        print("用法: MacXterm <about|decode VALUE|import INI|export OUT [--template INI]|list|recent [N]|touch IDENT|rdp PATH|credential set-password|set-passphrase|delete|status IDENT>")
     }
 }
 
@@ -194,4 +213,31 @@ private func storeURL() -> URL {
         .appendingPathComponent(".macxterm/sessions.tsv")
 }
 
-main()
+@MainActor
+private func runRDP(for path: SessionPath) async -> Int32 {
+    do {
+        let (store, _) = try SessionStore.load(from: storeURL()).get()
+        let client = try await SessionService(store: store).startRDP(
+            for: path, credentials: KeychainCredentialStore(), certificatePrompt: RDPCertificateAlert.prompt)
+        let status = await client.waitUntilExit()
+        if status != 0 { print("FreeRDP 已退出，状态码：\(status)") }
+        return status
+    } catch RDPError.certificateRejected {
+        print("已取消 RDP 连接。")
+    } catch RDPError.missingClient {
+        print("未找到 FreeRDP 3 客户端，请先安装 FreeRDP。")
+    } catch RDPError.certificateProbeFailed {
+        print("无法取得 RDP 服务器证书，请检查地址、端口和 NLA 设置。")
+    } catch DesktopError.authenticationRequired {
+        print("钥匙串中没有此会话的密码，请先用 credential set-password 保存。")
+    } catch DesktopError.invalidBookmark, DesktopError.unsupportedProtocol {
+        print("找不到有效的 RDP 会话，请使用 list 中的完整路径。")
+    } catch RDPError.invalidUsername {
+        print("请先为 RDP 会话填写有效的用户名。")
+    } catch {
+        print("RDP 连接失败：\(error)")
+    }
+    return 1
+}
+
+MainActor.assumeIsolated { main() }

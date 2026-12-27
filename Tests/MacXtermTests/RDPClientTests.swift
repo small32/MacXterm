@@ -19,6 +19,13 @@ final class RDPClientTests: XCTestCase {
         }
     }
 
+    func testCertificatePolicyArgumentVariant() throws {
+        let strict = try RDPClient.arguments(for: desktop(), certificate: .deny)
+        XCTAssertEqual(strict, ["/v:10.0.0.1:3389", "/u:user", "/sec:nla", "/cert:deny", "/from-stdin:force"])
+        let skipped = try RDPClient.arguments(for: desktop(), certificate: .ignore)
+        XCTAssertEqual(skipped, ["/v:10.0.0.1:3389", "/u:user", "/sec:nla", "/cert:ignore", "/from-stdin:force"])
+    }
+
     func testRejectBeforeAskingForPassword() throws {
         let missing: () throws -> String = { XCTFail("不可用时不应读取钥匙串"); return "" }
         XCTAssertThrowsError(try RDPClient(endpoint: desktop(), executable: nil, password: missing)) {
@@ -122,5 +129,26 @@ final class RDPClientTests: XCTestCase {
         XCTAssertThrowsError(try other.startRDP(for: rdp, credentials: noPassword, executable: nil)) {
             XCTAssertEqual($0 as? RDPError, .missingClient)
         }
+    }
+
+    func testBundledClientLookupInAppBundle() throws {
+        let dir = NSTemporaryDirectory() + "MacXtermBundle-" + UUID().uuidString
+        let app = URL(fileURLWithPath: dir).appendingPathComponent("MacXterm.app")
+        let bin = app.appendingPathComponent("Contents/Resources/FreeRDP/bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        XCTAssertNil(RDPClient.bundledClient(in: app))
+        let client = bin.appendingPathComponent("sdl-freerdp")
+        try Data([0x7f, 0x45, 0x4c, 0x46]).write(to: client)
+        XCTAssertNil(RDPClient.bundledClient(in: app))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: client.path)
+        XCTAssertEqual(RDPClient.bundledClient(in: app), client)
+        let flatApp = URL(fileURLWithPath: dir).appendingPathComponent("Flat.app")
+        let flat = flatApp.appendingPathComponent("Resources/FreeRDP/bin")
+        try FileManager.default.createDirectory(at: flat, withIntermediateDirectories: true)
+        let flatClient = flat.appendingPathComponent("sdl-freerdp")
+        try Data([0x7f, 0x45, 0x4c, 0x46]).write(to: flatClient)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: flatClient.path)
+        XCTAssertEqual(RDPClient.bundledClient(in: flatApp), flatClient)
     }
 }

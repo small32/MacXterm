@@ -145,8 +145,19 @@ public final class SSHConnection {
         case .password(let password):
             return SingleOfferAuthDelegate(config: config, offer: .password(.init(password: password)))
         case .privateKey(let path, let passphrase):
-            let key = try OpenSSHKey.load(path: path, passphrase: passphrase)
-            return SingleOfferAuthDelegate(config: config, offer: .privateKey(.init(privateKey: key)))
+            let parsed = try OpenSSHKey.parse(path: path, passphrase: passphrase)
+            if let key = parsed.privateKey {
+                return SingleOfferAuthDelegate(config: config, offer: .privateKey(.init(privateKey: key)))
+            }
+            // NIOSSH 0.15 的 NIOSSHPrivateKey 只接受 Ed25519/ECDSA，且不暴露会话标识，
+            // 无法在连接层完成 RSA 签名；解析与签名本身由 OpenSSHKey 提供。
+            if parsed.rsaKey != nil {
+                throw SSHError.unsupported("RSA 私钥已解析，但当前 NIOSSH 不暴露自定义签名入口，暂无法用于 SSH 认证")
+            }
+            throw SSHError.keyLoadFailed("无法构造私钥签名器")
+        case .sshAgent:
+            // 同上：agent 可列出密钥并签名，但 NIOSSH 只接受内置 NIOSSHPrivateKey 签名。
+            throw SSHError.unsupported("ssh-agent 客户端可用，但当前 NIOSSH 不支持外部签名器接入认证")
         case .custom:
             throw SSHError.unsupported("需由调用方提供认证方式（password 或 privateKey）")
         }

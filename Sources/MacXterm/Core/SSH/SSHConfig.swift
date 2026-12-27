@@ -4,6 +4,8 @@ import Foundation
 public enum SSHAuthMethod: Equatable, Hashable {
     case password(String)
     case privateKey(path: String, passphrase: String?)
+    /// 通过 SSH_AUTH_SOCK 上的 ssh-agent 认证。
+    case sshAgent
     /// 交给外部回调提供密钥（UI 可接钥匙串）。
     case custom
 }

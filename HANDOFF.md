@@ -5,7 +5,7 @@
 
 ## 1. 项目概述
 
-**MacXterm**：MobaXterm 风格的 macOS 原生终端应用，Swift + AppKit（界面待定），个人研究用独立实现，不基于 MobaXterm 代码。
+**MacXterm**：MobaXterm 风格的 macOS 原生终端应用，Swift + AppKit（原生主界面已按 `pixel-spec.md` 实现），个人研究用独立实现，不基于 MobaXterm 代码。
 
 - 仓库：`https://github.com/small32/MacXterm`（公开，默认分支 `main`）
 - 当前提交：`980a62f`（改名提交）；上一提交 `f7ebee2`（功能内核）
@@ -14,7 +14,7 @@
 ### 开发方向（重要）
 
 - **只做 Swift/macOS**。Windows 版、Tauri/React 版、Rust 内核已全部废弃删除，不要恢复。
-- **先写功能代码，界面晚点做**：界面由用户在 macOS 上自行完成，Agent 负责无 UI 的功能层（连接、协议、传输、数据）。
+- **界面与功能并行**：主界面已按 `ROADMAP.md` / `pixel-spec.md` 在 `Sources/MacXterm/UI/` 实现并接入功能层；继续补齐协议、传输与尚未接入界面的长尾能力。
 - 功能目标：一比一复刻 MobaXterm 的核心体验（会话管理、SSH/SFTP、终端、分屏、多标签等）。协议栈工作量大，**不要谎称完成**；未接入的部分要如实标注。
 
 ## 2. 当前代码结构
@@ -22,7 +22,21 @@
 ```
 Package.swift               SwiftPM 包（macOS 13+，可执行目标 MacXterm + 测试目标 MacXtermTests）
 Sources/MacXterm/
-  main.swift                CLI 入口（about / decode / import / export / list）
+  main.swift                无参数进入原生 GUI；子命令 about / decode / import / export / list / recent / touch / credential / rdp 走 CLI
+  RDPCertificateAlert.swift  RDP 连接使用的 AppKit 原生证书提示
+  UI/                      原生 AppKit 主界面（按 pixel-spec.md）
+    MXAppDelegate.swift           App 委托与屏幕顶部菜单
+    MXMainWindowController.swift  主窗口布局、工具栏/侧栏与功能层连接
+    MXTheme.swift                 深色基准、深浅色 token 与像素度量
+    MXAssets.swift                脱敏 sprite 加载
+    MXTabStripView.swift          标签栏与快速连接
+    MXSessionTreeView.swift       会话树、筛选、单击/双击
+    MXHomeView.swift              主页、最近会话与搜索
+    MXTerminalView.swift          终端渲染、输入与 resize
+    MXTerminalSplitView.swift     分屏布局与窗格路由
+    MXSFTPPanelView.swift         侧栏本地/远程 SFTP 面板（LocalSftpClient / RemoteSftpClient）
+    MXSSHReconnectController.swift SSH 连接生命周期与 ConnectionManager 自动重连
+    MXStatusBarView.swift         状态栏
   Core/
     Session.swift           会话模型：SessionPath（层级路径主键）、Session（含 lastUsed/sortOrder）、ConnectionParams、SessionKind
     BookmarkCodec.swift     格式 A/B/C 编解码 + BookmarkTemplate（实测骨架模板）
@@ -44,8 +58,11 @@ Sources/MacXterm/
       SSHConnection.swift   连接管理：NIO 握手、主机密钥校验、超时、会话子通道
       SSHSession.swift      SSH shell 会话：PTY+shell 请求、写输入、输出/退出回调、resize
       OpenSSHKey.swift      OpenSSH 私钥文件解析（Ed25519 / ECDSA P-256/384/521）
+    Desktop/
+      RDPNegotiation.swift  RDP X.224 协商 framer（探测前先协商再 TLS）
   Resources/Assets/         sprite 资源（11 张 png，已脱敏），供界面复刻用
-Tests/MacXtermTests/        12 个测试文件：codec / INI / store / service / 终端 / SSH 配置 / 私钥解析 / SFTP 协议与本地客户端 / 凭据 / 连接状态机与重连
+Tests/MacXtermTests/        功能测试（codec / INI / store / service / 终端 / SSH 配置 / 私钥解析 / SFTP / 凭据 / 连接状态机 / RDP 证书等）
+scripts/bundle-app.py       将 MacXterm 与 FreeRDP 及其依赖打包成独立 .app
 pixel-spec.md               像素级界面规格（从截图实测反推，含 macOS 适配章节）
 ```
 
@@ -99,13 +116,17 @@ User sessions\Project\Session
 
 1. ~~编译未验证~~ **已完成**（P0）：`swift build` 零错误零源码警告，23 个断言全部通过。修复要点：`PtySession` 改用 `forkpty` 并把 `waitpid` 移到独立线程（原来占用读源队列导致死锁）；`BookmarkRecord` 分组切分修正（字段串是 `parts[2]`）；`TermScreen` 补 `Cell(ch:fg:bg:)` 构造；`IniDocument` 的 `UnicodeScalar(0xFFFD)` 类型推断；`SessionService` 记录导入源 INI 用于无模板导出保真。测试环境说明：本机只有 Command Line Tools、没有 XCTest，`swift test` 无法编译测试目标；用临时 XCTest 兼容层跑完了全部断言（未提交到仓库）。
 2. **SFTP 远程传输层（P2）已完成**：`RemoteSftpClient` 在 P1 的 SSH 连接上打开 `sftp` 子系统并实现 SFTP v3 协议（`Sources/MacXterm/Core/SFTP/`），`listDirectory`/`download`/`upload`/`createDirectory`/`remove`/`rename` 全部可用，32KB 分块 + 进度回调。支持 `init(config:)`（自建 SSH 连接）和 `init(connection:)`（复用已有连接）。已用真实 `sftp-server` 端到端验证。**尚未支持**：断点续传、传输取消/超时重试、符号链接语义、posix-rename 扩展。
-3. **终端交互（P3）已完成**：`TermScreen` 扩展了 `TermColor`（`.palette(0..255)` / `.rgb`）、scrollback（`scrollback`、`fullText`、`maxScrollback`）、备用屏（1049/1047/1048）、滚动区域（DECSTBM）、IL/DL/ICH/DCH/ECH、DECTCEM 光标可见性、鼠标模式（1000/1002/1003/1006/1015）解析与 `encodeMouseEvent` 编码、OSC 52 剪贴板回调；修复 CRLF 被 Swift 当作单个 Character 导致换行失效的潜伏 bug。`PtySession` 设 TERM=xterm-256color/COLORTERM=truecolor，resize 发 SIGWINCH（实测 zsh trap 收到），新增静态/实例的 `clipboardText()`/`setClipboardText`/`copyToClipboard`（NSPasteboard）。真实 shell 验证过 ls -G 彩色、vim 备用屏与写文件、top 进程表、resize 前后 stty size 正确。**未覆盖**：宽字符/组合 emoji（按 Character 存 Cell）、鼠标悬停语义、剪贴板仅纯文本、`feed(Data)` 跨块 UTF-8 拆分未做流式解码。
-4. **PTY 已在本地验证**：已用真实 zsh 验证过启动、输出、resize、退出回收；仍需在 UI 集成场景复测。
+3. **终端交互（P3）已完成**：`TermScreen` 扩展了 `TermColor`（`.palette(0..255)` / `.rgb`）、scrollback（`scrollback`、`fullText`、`maxScrollback`）、备用屏（1049/1047/1048）、滚动区域（DECSTBM）、IL/DL/ICH/DCH/ECH、DECTCEM 光标可见性、鼠标模式（1000/1002/1003/1006/1015）解析与 `encodeMouseEvent` 编码、OSC 52 剪贴板回调；修复 CRLF 被 Swift 当作单个 Character 导致换行失效的潜伏 bug。`PtySession` 设 TERM=xterm-256color/COLORTERM=truecolor，resize 发 SIGWINCH（实测 zsh trap 收到），新增静态/实例的 `clipboardText()`/`setClipboardText`/`copyToClipboard`（NSPasteboard）。真实 shell 验证过 ls -G 彩色、vim 备用屏与写文件、top 进程表、resize 前后 stty size 正确。宽字符/组合 emoji 按两列宽字符存储（续格标记 `isWideContinuation`），`feed(Data)` 缓存未完成字节支持跨块流式 UTF-8。**未覆盖**：鼠标悬停语义、剪贴板仅纯文本。
+4. **PTY 已在本地验证**：已用真实 zsh 验证过启动、输出、resize、退出回收；主界面已通过 `TabManager`/`MXTerminalView` 接入，GUI 场景复测尚未记录。
 5. **SSH 连接层（P1）已完成基础可用**：`SSHConnection`（握手/认证/超时/关闭）+ `SSHSession`（PTY + shell、写入、输出/退出回调、resize）+ `OpenSSHKey`（Ed25519、ECDSA P-256/384/521 私钥解析）。已用临时本地 sshd 做过端到端验证：私钥认证、打开 shell、写命令读回显、`stty size` 确认 PTY 尺寸、`exit` 退出码 0、错误主机密钥 pin 被拒、缺失私钥/端口不可达均正确报错不崩溃。**尚未支持**：密码认证未实测（仅代码路径）、加密私钥（bcrypt）不支持、RSA 私钥不支持、ssh-agent 不支持、`SSHConnection.globalRequestDelegate`/端口转发未接。
 6. **会话管理与凭据（P4）已完成**：`KeychainCredentialStore`（Security 框架 generic password，测试用唯一 service 清理）与 `MemoryCredentialStore`；`SessionService` 的 `setPassword`/`password`/`setKeyPassphrase`/`keyPassphrase`/`setPrivateKeyPath`/`sshConfig(forSession:credentials:)`/`removeSession`。`ConnectionStateMachine`+`ConnectionRetryPolicy`+`ConnectionManager` 已测试退避、最多重试次数、连接丢失重连、retryNow、stop 取消。`SessionStore.touch/recent/sortedSessions/grouped`，CLI `recent`/`touch`/`credential`（秘密经 stdin，不打印；`MACXTERM_HOME` 可隔离目录）。**未覆盖**：真实 SSH 连接上的自动重连集成（Manager 提供回调式 connect 闭包，UI 需把 SSHConnection.connect 传进去并调用 connectionLost）；sudo/SSH agent 凭据。
-7. **界面未开始**（用户安排，Agent 不做）。
+7. **主界面已实现**（按 `pixel-spec.md`，代码位于 `Sources/MacXterm/UI/`，共 13 个 Swift 文件）：`main.swift` 无参数启动 `MXAppDelegate` → `MXMainWindowController`；`.app` 与 `swift run MacXterm` 共用该入口。深色基准 + `MXTheme` 深浅色 token（⌘T 菜单切换），原生透明标题栏留 28px 交通灯空间、屏幕顶部 App 菜单、系统 overlay 滚动条；工具栏、标签栏（快速连接 `user@host`）、会话树、主页、终端/分屏、SFTP 本地/远程面板与状态栏均已落地。RDP 证书提示由 `RDPCertificateAlert` 接入。
+   - **与功能层连接点**：`SessionService` 负责 INI 导入/导出、`sshConfig(forSession:credentials:)` 与 `startRDP`，配合 `SessionStore` 及 `MACXTERM_HOME`；`KeychainCredentialStore` 提供 SSH/RDP 凭据。本地终端与 PTY 由 `TabManager` 创建/切换/分屏/路由输入与 resize，底层 `PtySession` 的输出经 `onOutput` 回到 `MXTerminalSplitView`。SSH 由 `MXSSHReconnectController` 封装 `SSHConnection` + `SSHSession` 与 `ConnectionManager`，首次主机密钥用原生 `NSAlert` 显示 SHA-256 指纹供确认并在当前会话内缓存，断线按指数退避自动重连，状态显示在状态栏，菜单提供「立即重连 SSH」「停止自动重连」；RDP 经 `SessionService.startRDP` 创建 `RDPClient` 并传 `RDPCertificateAlert.prompt`，返回客户端由控制器持有；侧栏 SFTP 面板用 `LocalSftpClient` 浏览本地目录，用 `RemoteSftpClient` 连接远程主机并支持上传/下载/新建目录/重命名/删除，密码按会话主键从钥匙串读取、不进入控件或日志。
+   - **长尾面板**：`MXLongTailActions.swift` 提供宏录制/回放（显式敏感标记、按窗格 UUID 回放）、多重执行（明确多选窗格，逐格写入）、SSH 转发（本地/远程/动态，仅 ssh-agent 与无口令私钥）、串口（必须选择设备并勾选 TX–RX 回环确认）、VNC 图形显示（Raw 编码 + 点击/常用键）和 ZModem 传输面板。
+   - **本轮补齐**：标签独立关闭按钮（×）与垂直分屏 ⇧⌘D；SFTP 远程私钥认证（Ed25519/ECDSA）、递归目录上传/下载、取消、连接/空闲超时与幂等读写重试；终端宽字符/组合 emoji 两列绘制与流式 UTF-8 解码。RSA 私钥解析与 `rsa-sha2-512/256`、`ssh-rsa` 签名已实现并经 OpenSSL 验签，但 NIOSSH 0.15 不暴露自定义签名器，连接认证明确抛 `unsupported`；`SSHAgentClient` 客户端已实现并列/签名，同样未接入连接认证；bcrypt 加密私钥未实现，明确报 `keyLoadFailed`。
+   - **当前未覆盖**：远程 SFTP 不处理符号链接与断点续传，取消或失败不清理已生成的部分文件；下载时拒绝 `..`、路径分隔符与符号链接，防止远端名称写到选定目录之外；VNC 不支持 Tight/ZRLE/Hextile 与滚轮；ZModem 未直连 SSH 通道（使用手工十六进制中继）；像素叠图比对未做（仓库无参考截图）。UI 兼容测试 34 项通过，全套 179 项 0 失败；真实 GUI 已验证会话树、主页、新建终端输入回显、中文与 emoji 宽字符渲染、终端鼠标选区与 ⌘C 复制、垂直分屏（菜单与 ⇧⌘D）、标签关闭按钮、SFTP 本地/远程面板、主题切换与长尾面板窗口层级。
 
-> 后续功能层（2026-12-26）：P5 标签/分屏和多重执行、P7 宏/ZModem/串口已实现并验证。系统 SSH 的三类转发（本地、远程、动态 SOCKS）均通过隔离回环 sshd 的真实字节往返，错误主机密钥被拒绝，停止后监听关闭，未修改用户 SSH 配置。物理串口枚举只看到调试控制台、蓝牙和不能确认外接适配器的节点，未打开未知设备，物理 TX–RX 用例默认跳过；伪终端 20 轮收发及 termios 恢复通过。ZModem 另经隔离 sshd 实测 256 KiB 上传、下载和同名保护通过（临时驱动）。VNC 为原生 TLS-first + 服务器证书验证 + VNC 口令认证（系统信任或指定根）；独立复验通过 TLS 1.2 握手、口令认证（与独立 DES oracle 一致）、ServerInit、2×2 首帧像素与键鼠消息，不受信证书、错误钉扎、主机名不符、TLS 1.1、明文 TCP 和仅 None 服务器均被拒绝且不读取口令；未对接真实 VNC 桌面。复验期间修复了三处回归：认证响应写出顺序、None 后多余字节、DES 密钥参数误传指针。RDP 使用独立 FreeRDP 3 进程及钥匙串密码，参数 `/sec:nla`、`/cert:deny`、`/from-stdin:force` 已按上游源码核对；临时解包的 FreeRDP 3.35.0 完成回环连接尝试、传输失败报告与主动停止验证（未完成真实 NLA 认证，不能称为认证失败退出），未验证真实 RDP 登录或桌面显示；`/cert:deny` 首次连接未登记服务器会被拒绝。界面及 UI 集成仍由用户负责；测试的硬件和网络验收不伪装为完成。
+> 后续功能层（2026-12-26）：P5 标签/分屏和多重执行、P7 宏/ZModem/串口已实现并验证。系统 SSH 的三类转发（本地、远程、动态 SOCKS）均通过隔离回环 sshd 的真实字节往返，错误主机密钥被拒绝，停止后监听关闭，未修改用户 SSH 配置。物理串口枚举只看到调试控制台、蓝牙和不能确认外接适配器的节点，未打开未知设备，物理 TX–RX 用例默认跳过；伪终端 20 轮收发及 termios 恢复通过。ZModem 另经隔离 sshd 实测 256 KiB 上传、下载和同名保护通过（临时驱动）。VNC 为原生 TLS-first + 服务器证书验证 + VNC 口令认证（系统信任或指定根）；独立复验通过 TLS 1.2 握手、口令认证（与独立 DES oracle 一致）、ServerInit、2×2 首帧像素与键鼠消息，不受信证书、错误钉扎、主机名不符、TLS 1.1、明文 TCP 和仅 None 服务器均被拒绝且不读取口令；未对接真实 VNC 桌面。复验期间修复了三处回归：认证响应写出顺序、None 后多余字节、DES 密钥参数误传指针。RDP 使用独立 FreeRDP 3 进程及钥匙串密码，参数 `/sec:nla`、`/from-stdin:force` 已按上游源码核对；默认 `/cert:deny` 严格拒绝未登记证书。CLI 的 `rdp` 命令将 `RDPCertificateAlert.prompt` 传给异步 `startRDP`。探测在同一连接上先做 RDP X.224 协商、再握手 TLS；验证失败时，主线程显示 `NSAlert`（服务器、CN、SHA-256 指纹、原因与风险）。默认取消，不取密码。明确点击“跳过并记住”才按主机和端口保存例外（0600，不存凭据）并改用 `/cert:ignore`，可用 `RDPCertificateExceptions.reset(host:port:)` 恢复严格。用户提供的真实 Windows 主机经原生弹窗确认跳过例外后，NLA 认证与图形桌面显示均已实测通过；默认路径仍会拒绝未登记证书。`scripts/bundle-app.py` 可把 FreeRDP 3.35.0 及其 43 个动态库依赖打包到 `MacXterm.app/Contents/Resources/FreeRDP`，改写为 `@loader_path` 引用并做 ad-hoc 签名，应用运行时优先使用内置客户端，无需用户另行安装。主界面已按上述现状接入功能层；未接入项如实列在第 7 条。
 
 ## 6. 功能补齐优先级（与用户确认过）
 
@@ -116,9 +137,9 @@ User sessions\Project\Session
 | P2 | SFTP 远程传输（接 P1 的 SSH 子系统） | **已完成**（本地提交），遗留见第 5 节 |
 | P3 | 终端交互完善（真彩色、鼠标、剪贴板、resize 同步） | **已完成**（本地提交），遗留见第 5 节 |
 | P4 | 会话管理（连接状态、重连、钥匙串凭据、分组排序） | **已完成**（本地提交），遗留见第 5 节 |
-| P5 | 多标签/分屏（多 PTY 实例） | 已实现，主线程调用 TabManager，按窗格 UUID 路由 |
-| P6 | RDP / VNC | VNC TLS-first + VNC 口令在隔离端点通过成功/拒绝复验；RDP 经独立 FreeRDP 3 进程接入，实际回环连接与失败退出已验证，真实桌面待外部环境 |
-| P7 | 多重执行、SSH 隧道、串口、ZModem、宏 | 功能接口已实现；三类转发与 ZModem 经隔离 SSH 实测，串口物理回环待确认设备；详见 README 和 ROADMAP |
+| P5 | 多标签/分屏（多 PTY 实例） | 已实现，主线程调用 TabManager，按窗格 UUID 路由；主界面已接标签切换、水平分屏与关闭当前标签（⌘W） |
+| P6 | RDP / VNC | VNC TLS-first + VNC 口令在隔离端点通过成功/拒绝复验；RDP 经独立 FreeRDP 3 进程接入，原生弹窗默认严格、可选跳过并记住例外，真实 Windows 桌面已验收；支持随 App 内置 FreeRDP；主界面已发起 RDP 并接入 VNC 图形面板（Raw 编码） |
+| P7 | 多重执行、SSH 隧道、串口、ZModem、宏 | 功能接口已实现；三类转发与 ZModem 经隔离 SSH 实测，串口物理回环待确认设备；五项均无主界面入口（宏菜单仅状态栏提示）；详见 README 和 ROADMAP |
 
 ## 7. 构建与测试（在 macOS 上）
 
@@ -127,6 +148,14 @@ git clone https://github.com/small32/MacXterm.git
 cd MacXterm
 swift build
 swift test
+```
+
+运行原生主界面：
+
+```bash
+open build/MacXterm.app       # 打包产物，或 Finder 双击
+swift run MacXterm            # 无参数进入 GUI
+swift run MacXterm list       # 带子命令仍为 CLI
 ```
 
 CLI 用法：
@@ -145,12 +174,12 @@ swift run MacXterm export out.ini --template /path/to/MobaXterm.ini
 - **脱敏**：代码/测试/文档/回复中不得出现真实主机名、IP、用户名、私钥路径、密文。样例一律用 `10.0.0.1`、`user`、`root` 等。
 - **不破解密码**：不处理 MobaXterm 的 `[Passwords]`/`[Sesspass]`/`[SSH_Hostkeys]` 解密，只研究结构。
 - **不伪造完成度**：协议栈没接完就如实标注；测试没跑就如实说明。
-- **界面不做**：用户安排界面由其在 macOS 上完成；Agent 只交付可被 UI 调用的功能接口（delegate/闭包友好，便于后续接 SwiftUI）。
+- **主界面现状**：按 `ROADMAP.md` / `pixel-spec.md` 在 `Sources/MacXterm/UI/` 实现了 AppKit 原生主界面并接入功能层；未接入项见第 5 节第 7 条，不得把功能层可用写成 UI 已完成。
 - **资源加载**：sprite 在 `Sources/MacXterm/Resources/Assets/`，SwiftPM 用 `Bundle.module.url(forResource:withExtension:)` 加载。
 
 ## 9. 给接手 Agent 的第一条指令
 
 ```
-1. 在 macOS 上 clone 仓库，swift build && swift test，把编译错误修掉（见第 5 节风险点）
-2. 修好后与用户确认 SSH 库选型（SwiftNIO SSH vs libssh2），开始 P1
+1. 在 macOS 上 clone 仓库，执行 swift build && swift test
+2. 打开打包的 MacXterm.app 或运行 swift run MacXterm 启动原生主界面，再按第 5 节遗留项与第 6 节优先级继续补齐
 ```

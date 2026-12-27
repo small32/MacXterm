@@ -230,6 +230,21 @@ public struct SessionService {
         }
     }
 
+    /// 异步 RDP 启动：certificatePrompt 非 nil 时先探测证书并按需弹窗；
+    /// 例外文件记住的主机+端口直接跳过校验。密码只在证书策略确定后读取。
+    public func startRDP(for path: SessionPath, credentials: CredentialStore,
+                         executable: URL? = RDPClient.installedClient(),
+                         certificatePrompt: RDPCertificatePrompt?,
+                         exceptions: RDPCertificateExceptions? = nil) async throws -> RDPClient {
+        try await RDPClient(endpoint: desktopEndpoint(for: path), executable: executable,
+                            certificatePrompt: certificatePrompt, exceptions: exceptions) {
+            guard let password = try credentials.secret(kind: .password, forSession: path.key) else {
+                throw DesktopError.authenticationRequired
+            }
+            return password
+        }
+    }
+
     public func secureVNC(for path: SessionPath, credentials: CredentialStore,
                           trustedRootDER: Data? = nil) throws -> VNCClient {
         try VNCClient(endpoint: desktopEndpoint(for: path), trustedRootDER: trustedRootDER) {

@@ -6,14 +6,27 @@
 
 MobaXterm 风格的**原生 macOS 终端**（Swift + AppKit），个人研究用独立实现。
 
-> 当前阶段：功能代码优先。界面与 UI 测试在 macOS 上完成。
+> 当前阶段：原生 AppKit 主界面已按 [pixel-spec.md](pixel-spec.md) 实现并与功能层接通；功能接口持续补齐。UI 自动化验收与逐像素比对结果以实测为准，本文档不宣称视觉验收通过。
 
 ## 结构
 
 ```
 Package.swift
 Sources/MacXterm/
-  main.swift              CLI 入口（about / decode / import / export / list）
+  main.swift              无参数进入原生 GUI；子命令 about / decode / import / export / list / recent / touch / credential / rdp 走 CLI
+  RDPCertificateAlert.swift  RDP 证书校验失败时的 macOS 原生提示
+  UI/
+    MXAppDelegate.swift          App 委托与屏幕顶部菜单
+    MXMainWindowController.swift 主窗口、工具栏/侧栏/状态栏布局与功能层连接
+    MXTheme.swift                深色基准、深浅色 token 与像素度量
+    MXAssets.swift               脱敏 sprite 资源加载
+    MXTabStripView.swift         标签栏、快速连接、主页/新建按钮
+    MXSessionTreeView.swift      会话树、筛选与双击激活
+    MXHomeView.swift             主页、最近会话与搜索
+    MXTerminalView.swift         终端渲染、键盘/鼠标/滚轮输入与 resize
+    MXTerminalSplitView.swift    嵌套分屏布局与窗格路由
+    MXSFTPPanelView.swift        侧栏 SFTP 本地文件浏览
+    MXStatusBarView.swift        底部状态与详情
   Core/
     Session.swift         会话模型（SessionPath 主键、ConnectionParams）
     BookmarkCodec.swift   格式 A/B/C 编解码（类型码 109/91/128/105）
@@ -36,23 +49,53 @@ Sources/MacXterm/
       SSHSession.swift     SSH shell 会话（PTY、输入、输出/退出回调、resize）
       OpenSSHKey.swift     OpenSSH 私钥解析（Ed25519 / ECDSA）
     Tabs/TabManager.swift 多标签、嵌套分屏、定向与批量输入
-    Desktop/              VNC 帧缓冲与远程桌面书签参数
+    Desktop/              VNC 帧缓冲与远程桌面书签参数（含 RDP 协商与证书策略）
     Forwarding/           系统 OpenSSH 转发进程
     Serial/               串口配置与双向读写
     ZModem/               lrzsz 字节流适配
     TerminalMacro.swift   显式录制与定向回放
   Resources/Assets/       像素级复刻用 sprite（已脱敏）
 Tests/MacXtermTests/     功能测试（codec / INI / store / service / 终端 / SSH 配置 / 私钥解析 / SFTP 协议 / 凭据 / 连接状态机）
+scripts/bundle-app.py     将 MacXterm 与 FreeRDP 及其依赖打包成独立 .app
 pixel-spec.md             从截图实测反推的像素规格
 ```
 
-## 构建（在 macOS 上）
+## 构建与运行（在 macOS 上）
 
 ```bash
 cd MacXterm
 swift build
 swift test
 ```
+
+打包成自带 FreeRDP 3 的 `MacXterm.app`（无需单独安装 FreeRDP）：
+
+```bash
+python3 scripts/bundle-app.py --freerdp-prefix "$(brew --prefix freerdp)" --app build/MacXterm.app
+```
+
+脚本递归收集 `sdl-freerdp` 的动态库依赖，改写为 `@loader_path` 相对引用并做 ad-hoc 签名；应用启动时优先使用 `Contents/Resources/FreeRDP/bin` 中的内置客户端，找不到时才回退到 `/opt/homebrew/bin` 和 `/usr/local/bin`。内置客户端存在但依赖损坏时不会自动回退，需要重新打包。
+
+直接打开 `build/MacXterm.app`（或 Finder 双击）即可启动原生主界面；用 SwiftPM 运行时，无参数进入 GUI，带子命令仍为 CLI：
+
+```bash
+open build/MacXterm.app
+swift run MacXterm              # 无参数 → 原生主界面
+swift run MacXterm list         # 带子命令 → CLI
+```
+
+## 原生主界面
+
+入口为 `main.swift` → `MXAppDelegate` → `MXMainWindowController`，会话存储沿用 `MACXTERM_HOME`（默认 `~/.macxterm/sessions.tsv`）。
+
+- **视觉基准**：按 `pixel-spec.md` 以深色为基准，`MXTheme`/`MXPalette` 提供 `dark`/`light` 两套 token；应用菜单「切换深浅色主题」或 ⌘T 切换，终端画布保持深色，终端字体优先 SF Mono。
+- **macOS 适配**：`titleVisibility = .hidden`、`titlebarAppearsTransparent = true`、`.fullSizeContentView`，工具栏顶部预留 `titlebarReserve = 28` px 给左上交通灯；不自绘 Windows 式菜单行，改用屏幕顶部 App 菜单；侧栏与 SFTP 列表采用系统 overlay 滚动条；UI 使用系统字体。
+- **工具栏与标签栏**：工具栏含新建终端、导入/导出、快速连接、分屏、主题切换、宏、多重执行、转发、串口与关于；标签栏提供快速连接输入框（`user@host`）、主页与新建终端按钮、标签切换，以及每个标签独立的关闭按钮（×）。
+- **会话树与主页**：会话树按 `SessionPath` 分组、支持筛选、单击显示地址与双击激活；主页展示最近 9 个会话、搜索框和「新建本地终端」「快速连接 / 导入会话」入口。
+- **终端与分屏**：`MXTerminalView` 渲染 `TermScreen`（16/256/真彩色、粗体、下划线、光标；CJK 与组合 emoji 按两列宽字符绘制，✓、❤ 等文本呈现符号按一列、带 VS16 时按两列；`feed(Data)` 跨块流式解码 UTF-8 并在非法序列处保留后续 ESC/ASCII；极少数默认文本呈现的 emoji 变体宽度为近似估算），处理键盘控制序列、鼠标选区拖动与 ⌘C 复制、鼠标按下与滚轮，布局变化时回调 resize；`MXTerminalSplitView` 按 `TabManager` 的 `PaneLayout` 排布嵌套分屏，支持水平（⌘D）与垂直（⇧⌘D）分屏。
+- **侧栏 SFTP 与状态栏**：SFTP 面板支持本地浏览（`LocalSftpClient`）与远程连接（`RemoteSftpClient`），按会话主键从钥匙串取密码；私钥认证使用 Ed25519/ECDSA OpenSSH 私钥（RSA 与 bcrypt 加密私钥受限，见下）。远程支持列目录、上传、下载、新建目录、重命名、删除，目录上传/下载递归逐文件传输，提供取消按钮与连接/空闲超时重试。底部状态栏左侧显示状态文本，右侧显示终端尺寸、会话数与当前主题。
+- **连接范围**：本地终端会话经 `TabManager` 创建，SSH 由 `MXSSHReconnectController` 接入 `ConnectionManager` 自动退避重连，首次主机密钥以原生 `NSAlert` 显示 SHA-256 指纹供确认（指纹在当前会话内缓存）；RDP 由 `RDPClient` 与 `RDPCertificateAlert` 处理证书提示。SSH 私钥支持 Ed25519 与 ECDSA（含 P-256/384/521）；RSA 私钥可解析并生成 `rsa-sha2-512/256`、`ssh-rsa` 签名，但 NIOSSH 不暴露自定义签名器，连接认证会明确报不支持；`SSHAgentClient` 可列密钥与请求签名，同样尚未接入 NIOSSH 认证；bcrypt 加密私钥未实现（明确报错）。VNC 图形显示、宏录制/回放、多重执行、SSH 转发、串口与 ZModem 由 `MXLongTailActions` 提供面板入口，具体覆盖范围见 `HANDOFF.md`。
+- **快捷键**（屏幕顶部菜单）：⌘N 新建本地终端、⌘I 导入会话、⌘E 导出会话、⌘K 快速连接、⌘H 主页、⌘D 水平分屏、⇧⌘D 垂直分屏、⌘W 关闭当前标签、⌘T 切换主题、⌘M 宏录制与回放、⌘Q 退出；终端内鼠标拖拽选区后 ⌘C 复制、⌘V 粘贴剪贴板文本，文本框的复制粘贴走 macOS 系统响应链。
 
 ## CLI 用法
 
@@ -76,7 +119,33 @@ swift run MacXterm credential delete 'Bookmarks\Demo'  # 删除会话及其钥�
 - `MacroRecorder.start()` 后显式调用 `record(_:sensitive:)`，`stop()` 返回可编码的 `TerminalMacro`。`play(in:paneID:)` 按原间隔回放到固定窗格，支持取消。只回放可信内容；调用方必须标记敏感输入，录制器不会自行识别密码。
 - `DesktopEndpoint(bookmark:)` 解析 VNC / RDP 书签。`VNCClient(endpoint:trustedRootDER:tlsPassword:)` 默认要求先建立 TLS 并校验服务器证书（系统根或单独指定的根，不做回退），再走 RFB 3.8 Raw 和 VNC 口令认证；口令最长 8 个 ASCII 字节，只在已认证的 TLS 连接收到认证挑战后读取。认证失败或被拒绝后不能复用客户端。`allowUnencryptedNone` 是单独的安全例外，仅供可信隧道或本地诊断。`connect()`、`nextFrame()` 在后台串行调用，给出 RGBA/CGImage 帧，支持键鼠输入。非标准 TLS 端口或 TLS 代理地址保护方式需由调用方明确选择，当前不自动嵌入代理，也不是标准 VeNCrypt。
 `SessionService.secureVNC(for:credentials:trustedRootDER:)` 和 `startRDP(for:credentials:executable:)` 以精确的会话路径读取密码。VNC 已在隔离的本机 TLS/RFB 端点通过 TLS 1.2 握手（钉扎根）、口令认证、ServerInit、2×2 首帧像素和键鼠消息的逐字节复验；不受信证书、错误钉扎、主机名不符、TLS 1.1、明文 TCP 和仅 None 的服务器均被拒绝且不读取口令。未对接真实 VNC 服务器或桌面。
-RDP 使用外部 FreeRDP 3 客户端进程，强制 NLA 和拒绝不信任服务器证书；密码经 stdin，不进参数或临时文件。`exitStatus == 0` 不单独表示已成功登录，也不保证有显示会话；安装独立 FreeRDP（`brew install freerdp`）并在有图形桌面的测试主机核对 NLA/证书失败和成功交互。临时解包的 FreeRDP 3.35.0 已完成本机回环连接尝试、传输失败报告与主动停止验证（收到合成的非 RDP 响应后记录传输失败并等待重试，由 `stop()` 终止）；未安装到系统，也没有真实 RDP 桌面验收。用户名按 FreeRDP 上游接口经 `/u:` 传入 argv，密码只经 stdin。`/cert:deny` 严格拒绝未登记证书，首次连接新服务器需先将其证书登记到 FreeRDP 证书库。设置 `MACXTERM_TEST_FREERDP_BIN` 指向已安装的 FreeRDP 3 客户端可运行本地失败路径测试（默认跳过）。
+
+RDP 使用独立的 FreeRDP 3 客户端，强制 NLA。用户名通过 `/u:` 传入，密码只通过标准输入传递，不进参数或临时文件。进程启动或正常退出不代表登录成功。
+
+### RDP 证书提示
+
+使用上面打包的 `MacXterm.app` 时已内置 FreeRDP 3；若直接运行 SwiftPM 可执行文件，则需本机安装 FreeRDP 3。用 `list` 查看已导入的 RDP 会话，确保会话有用户名和钥匙串密码，再运行：
+
+```bash
+swift run MacXterm rdp 'Bookmarks\Demo'
+```
+
+程序先协商 RDP（X.224 / NLA），再用 TLS 读取证书。受信时走 FreeRDP 严格校验；无法取得证书时停止连接。若证书未通过 macOS 校验，会显示原生 `NSAlert`，列出服务器和端口、证书名称、可复制的 SHA-256 指纹以及失败原因。
+
+- **取消**（默认，回车或 Esc）：不读取密码、不启动 FreeRDP，也不保存例外。
+- **跳过并记住**：仅在与管理员核对指纹后选择。该主机和端口以后直接使用 `/cert:ignore`，**即使换了证书也不会再提示**。这不是固定指纹。其他目标不受影响。
+
+AppKit 调用方可直接复用弹窗，并在会话期间持有返回的客户端：
+
+```swift
+let client = try await service.startRDP(for: path, credentials: credentials,
+                                        certificatePrompt: RDPCertificateAlert.prompt)
+```
+
+例外文件位于 `~/.macxterm/rdp-certificate-exceptions.json`（可用 `MACXTERM_HOME` 更换目录），权限 0600，只保存主机、端口、指纹和时间。调用 `try RDPCertificateExceptions().reset(host: "10.0.0.1", port: 3389)` 可清除单个例外。同步 `startRDP(for:credentials:executable:)` 始终使用 `/cert:deny`，不读取例外或弹窗。FreeRDP 独立校验证书，macOS 的探测通过不保证 FreeRDP 一定接受。设置 `MACXTERM_TEST_FREERDP_BIN` 指向客户端可运行本地失败路径测试（默认跳过）。
+
+### 其他连接和传输接口
+
 - `SSHForwardingSession` 启动独立的系统 SSH 进程，支持本地、远程和动态 SOCKS 转发。要求主机密钥已受信、可非交互公钥登录，监听请求限定回环地址；远端绑定仍受服务端配置控制。持有对象维持进程，`stop()` 停止。进程存活不代表转发就绪。
 - `SerialPort` 默认 115200、8N1、无流控。接收回调运行在后台队列，非阻塞写入返回字节数，未写部分需重试。等待 `onClose` 后再打开同一设备。
 - `ZModemTransfer` 依赖 `brew install lrzsz` 和 macOS `sandbox-exec`。在独立工作线程分别调用 `writeFromPeer`、`readForPeer` 传递原始字节；输出读尽后调用 `finish()`。接收目录需支持硬链接，不覆盖同名文件。设置 `LRZSZ_TEST_BIN="$(brew --prefix lrzsz)/bin"` 可启用真实收发测试；经隔离 `sshd` 的上传、下载与同名保护已用临时驱动实测通过（262,144 字节逐字节一致），该驱动未入库。物理串口验收另用 `MACXTERM_SERIAL_CONFIRM=TX_RX_LOOPBACK` 和 `MACXTERM_SERIAL_DEVICE=/dev/cu.<已确认回环端口>`，未确认设备时跳过；本机只发现调试控制台、蓝牙及一个未识别节点，未打开物理设备。

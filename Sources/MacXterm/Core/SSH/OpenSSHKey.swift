@@ -2,14 +2,16 @@ import Foundation
 import Crypto
 import NIOSSH
 
-/// OpenSSH 私钥文件解析器：支持 Ed25519、ECDSA P-256/P-384/P-521（含 bcrypt 加密私钥暂不支持的明确报错）。
-/// 不打印、不落盘密钥内容；只用于把 `~/.ssh/id_*` 这类文件转成 NIOSSHPrivateKey。
+/// OpenSSH 私钥文件解析器：支持 Ed25519、ECDSA P-256/P-384/P-521 与 RSA。
+/// RSA 返回自定义签名器（NIOSSHPrivateKey 未暴露 RSA 构造入口）；bcrypt 加密私钥未实现。
+/// 不打印、不落盘密钥内容；只用于把 `~/.ssh/id_*` 这类文件转成认证凭据。
 public enum OpenSSHKey {
     public enum KeyAlgorithm: Equatable {
         case ed25519
         case ecdsaP256
         case ecdsaP384
         case ecdsaP521
+        case rsa
 
         public var typeName: String {
             switch self {
@@ -17,33 +19,67 @@ public enum OpenSSHKey {
             case .ecdsaP256: return "ecdsa-sha2-nistp256"
             case .ecdsaP384: return "ecdsa-sha2-nistp384"
             case .ecdsaP521: return "ecdsa-sha2-nistp521"
+            case .rsa: return "ssh-rsa"
             }
         }
     }
 
     public struct ParsedKey {
         public let algorithm: KeyAlgorithm
-        public let privateKey: NIOSSHPrivateKey
+        /// Ed25519/ECDSA 返回可直接交给 NIOSSH 的私钥；RSA 时为 nil。
+        public let privateKey: NIOSSHPrivateKey?
+        /// RSA 私钥（仅 OpenSSH 明文格式）；其他算法为 nil。
+        public let rsaKey: SSHRSAPrivateKey?
+
+        internal init(algorithm: KeyAlgorithm, privateKey: NIOSSHPrivateKey? = nil, rsaKey: SSHRSAPrivateKey? = nil) {
+            self.algorithm = algorithm
+            self.privateKey = privateKey
+            self.rsaKey = rsaKey
+        }
     }
 
-    /// 从私钥文件路径加载。
+    /// 从私钥文件路径加载 NIOSSH 私钥（RSA 请使用 `parse(path:)`）。
     public static func load(path: String, passphrase: String? = nil) throws -> NIOSSHPrivateKey {
+        let parsed = try parse(path: path, passphrase: passphrase)
+        guard let key = parsed.privateKey else {
+            throw SSHError.unsupported("RSA 私钥无法表示为 NIOSSHPrivateKey，请使用 OpenSSHKey.parse(path:)")
+        }
+        return key
+    }
+
+    /// 从 OpenSSH 私钥文本加载 NIOSSH 私钥（RSA 请使用 `parse(text:)`）。
+    public static func load(text: String, passphrase: String? = nil) throws -> NIOSSHPrivateKey {
+        let parsed = try parse(text: text, passphrase: passphrase)
+        guard let key = parsed.privateKey else {
+            throw SSHError.unsupported("RSA 私钥无法表示为 NIOSSHPrivateKey，请使用 OpenSSHKey.parse(text:)")
+        }
+        return key
+    }
+
+    /// 从 PEM 字节加载 NIOSSH 私钥（RSA 请使用 `parse(data:)`）。
+    public static func load(data: Data, passphrase: String? = nil) throws -> NIOSSHPrivateKey {
+        let parsed = try parse(data: data, passphrase: passphrase)
+        guard let key = parsed.privateKey else {
+            throw SSHError.unsupported("RSA 私钥无法表示为 NIOSSHPrivateKey，请使用 OpenSSHKey.parse(data:)")
+        }
+        return key
+    }
+
+    public static func parse(path: String, passphrase: String? = nil) throws -> ParsedKey {
         guard let data = FileManager.default.contents(atPath: path) else {
             throw SSHError.keyLoadFailed("无法读取私钥文件: \(path)")
         }
-        return try load(data: data, passphrase: passphrase)
+        return try parse(data: data, passphrase: passphrase)
     }
 
-    /// 从 OpenSSH 私钥文本加载。
-    public static func load(text: String, passphrase: String? = nil) throws -> NIOSSHPrivateKey {
+    public static func parse(text: String, passphrase: String? = nil) throws -> ParsedKey {
         guard let data = text.data(using: .utf8) else {
             throw SSHError.keyLoadFailed("私钥文本编码无效")
         }
-        return try load(data: data, passphrase: passphrase)
+        return try parse(data: data, passphrase: passphrase)
     }
 
-    /// 从 PEM 字节加载。
-    public static func load(data: Data, passphrase: String? = nil) throws -> NIOSSHPrivateKey {
+    public static func parse(data: Data, passphrase: String? = nil) throws -> ParsedKey {
         guard let text = String(data: data, encoding: .utf8) else {
             throw SSHError.keyLoadFailed("私钥不是文本格式")
         }
@@ -62,7 +98,7 @@ public enum OpenSSHKey {
 
     private static let magic = "openssh-key-v1\u{0}"
 
-    private static func parse(payload: Data, passphrase: String?) throws -> NIOSSHPrivateKey {
+    private static func parse(payload: Data, passphrase: String?) throws -> ParsedKey {
         var reader = BinaryReader(Data(payload))
         guard let magicBytes = reader.readBytes(count: magic.utf8.count),
               String(decoding: magicBytes, as: UTF8.self) == magic else {
@@ -81,7 +117,8 @@ public enum OpenSSHKey {
 
         guard cipherName == "none" else {
             if kdfName == "bcrypt" {
-                throw SSHError.keyLoadFailed("加密私钥（bcrypt）暂不支持解密")
+                // 现有 SwiftPM 依赖不含 bcrypt_pbkdf 与 AES-CTR；不伪造解密。
+                throw SSHError.keyLoadFailed("加密私钥（bcrypt）暂不支持解密：缺少 bcrypt_pbkdf 与 AES-CTR 实现")
             }
             throw SSHError.keyLoadFailed("不支持的私钥加密方式: \(cipherName)")
         }
@@ -89,7 +126,7 @@ public enum OpenSSHKey {
         return try parsePrivateBlock(privateBlock)
     }
 
-    private static func parsePrivateBlock(_ block: Data) throws -> NIOSSHPrivateKey {
+    private static func parsePrivateBlock(_ block: Data) throws -> ParsedKey {
         var r = BinaryReader(block)
         guard let check1 = r.readUInt32(), let check2 = r.readUInt32(), check1 == check2 else {
             throw SSHError.keyLoadFailed("私钥校验失败（数据损坏）")
@@ -109,7 +146,7 @@ public enum OpenSSHKey {
             let key: Curve25519.Signing.PrivateKey
             do {
                 key = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
-                return NIOSSHPrivateKey(ed25519Key: key)
+                return ParsedKey(algorithm: .ed25519, privateKey: NIOSSHPrivateKey(ed25519Key: key))
             } catch {
                 throw SSHError.keyLoadFailed("ed25519 私钥构造失败: \(error)")
             }
@@ -122,7 +159,18 @@ public enum OpenSSHKey {
                 throw SSHError.keyLoadFailed("ECDSA 私钥字段不完整")
             }
             _ = curveName; _ = comment
-            return try makeECDSAPrivateKey(keyType: keyType, publicPoint: publicPoint, privateScalar: privateScalar)
+            let key = try makeECDSAPrivateKey(keyType: keyType, publicPoint: publicPoint, privateScalar: privateScalar)
+            let algorithm: KeyAlgorithm
+            switch keyType {
+            case "ecdsa-sha2-nistp256": algorithm = .ecdsaP256
+            case "ecdsa-sha2-nistp384": algorithm = .ecdsaP384
+            default: algorithm = .ecdsaP521
+            }
+            return ParsedKey(algorithm: algorithm, privateKey: key)
+
+        case "ssh-rsa":
+            let rsa = try SSHRSAPrivateKey.parseOpenSSH(privateFields: r.readRemaining())
+            return ParsedKey(algorithm: .rsa, rsaKey: rsa)
 
         default:
             throw SSHError.unsupported("暂不支持该私钥算法: \(keyType)")
@@ -130,7 +178,8 @@ public enum OpenSSHKey {
     }
 
     private static func makeECDSAPrivateKey(keyType: String, publicPoint: Data, privateScalar: Data) throws -> NIOSSHPrivateKey {
-        // 私钥标量是大端整数，需要左补零到曲线字节长度。
+        // 私钥标量是 SSH mpint：最高位为 1 时会多一个前导 0x00（P-256 变 33 字节），
+        // CryptoKit 只接受恰好为曲线字节长度的标量，需先去掉 mpint 符号位再左补零。
         let scalarLength: Int
         switch keyType {
         case "ecdsa-sha2-nistp256": scalarLength = 32
@@ -138,9 +187,14 @@ public enum OpenSSHKey {
         case "ecdsa-sha2-nistp521": scalarLength = 66
         default: throw SSHError.unsupported("未知 ECDSA 曲线: \(keyType)")
         }
-        let normalized = privateScalar.count < scalarLength
-            ? Data(repeating: 0, count: scalarLength - privateScalar.count) + privateScalar
-            : privateScalar
+        var trimmed = privateScalar
+        while trimmed.count > scalarLength, trimmed.first == 0 { trimmed.removeFirst() }
+        guard trimmed.count <= scalarLength else {
+            throw SSHError.keyLoadFailed("ECDSA 私钥标量长度无效")
+        }
+        let normalized = trimmed.count < scalarLength
+            ? Data(repeating: 0, count: scalarLength - trimmed.count) + trimmed
+            : trimmed
         _ = publicPoint
         do {
             switch keyType {
@@ -179,5 +233,10 @@ private struct BinaryReader {
     mutating func readString() -> Data? {
         guard let length = readUInt32() else { return nil }
         return readBytes(count: Int(length))
+    }
+
+    mutating func readRemaining() -> Data {
+        defer { offset = data.count }
+        return offset < data.count ? data.subdata(in: offset..<data.count) : Data()
     }
 }

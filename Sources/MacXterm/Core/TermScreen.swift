@@ -60,6 +60,10 @@ public final class TermScreen {
         public var bold: Bool = false
         public var underline: Bool = false
         public var reverse: Bool = false
+        /// 该字符占用的终端列数（1 或 2）；宽字符的后续列用 `isWideContinuation` 占位。
+        public var displayWidth: Int = 1
+        public var isWideContinuation: Bool = false
+
         public init() {}
         public init(ch: Character, fg: UInt8 = 16, bg: UInt8 = 16) {
             self.ch = ch
@@ -67,6 +71,7 @@ public final class TermScreen {
             self.bg = bg
             if fg != 16 { self.fgColor = .palette(fg) }
             if bg != 16 { self.bgColor = .palette(bg) }
+            self.displayWidth = Self.measureDisplayWidth(ch)
         }
         public init(ch: Character, fg: UInt8, bg: UInt8,
                     fgColor: TermColor, bgColor: TermColor,
@@ -79,6 +84,115 @@ public final class TermScreen {
             self.bold = bold
             self.underline = underline
             self.reverse = reverse
+            self.displayWidth = Self.measureDisplayWidth(ch)
+        }
+
+        /// 估算字符在等宽终端网格中的列宽：CJK 全角、emoji 与组合标记按终端常见规则处理。
+        public static func measureDisplayWidth(_ ch: Character) -> Int {
+            let scalars = ch.unicodeScalars
+            guard let base = scalars.first else { return 0 }
+            // 组合标记、变体选择符、孤立 ZWJ/keycap 组合符不占独立列，附在前一个字素上。
+            if isCombining(base) || isVariationSelector(base) || base.value == 0x200D || base.value == 0x20E3 { return 0 }
+            // 区域指示符成对构成国旗，占 2 列。
+            if isRegionalIndicator(base) {
+                var pairs = 0
+                for scalar in scalars where isRegionalIndicator(scalar) { pairs += 1 }
+                return pairs >= 2 ? 2 : 1
+            }
+            if isEmojiBase(base) {
+                // ZWJ 序列、肤色修饰、keycap 等组合 emoji 整体计 2 列。
+                if scalars.contains(where: { $0.value == 0x200D || isEmojiModifier($0) || isCombiningEnclosingKeycap($0) }) {
+                    return 2
+                }
+                // 仅当后续没有 ZWJ/修饰符号时按单个字形宽度判断。
+            }
+            let hasEmojiPresentation = scalars.contains { isEmojiPresentation($0) }
+            return isWideOrFullwidth(base) || hasEmojiPresentation ? 2 : 1
+        }
+
+        /// 判断 ch 是否是紧邻前一个字形时应合并的扩展部分（组合标记、VS、ZWJ、肤色、keycap、成对国旗）。
+        static func isGraphemeExtender(_ ch: Character, previous: Character) -> Bool {
+            guard let first = ch.unicodeScalars.first else { return false }
+            // 前一字形以 ZWJ 结尾时，后续任何字符都属于同一个字素簇。
+            if previous.unicodeScalars.last?.value == 0x200D { return true }
+            if first.value == 0x200D { return true }
+            if isVariationSelector(first) || isEmojiModifier(first) || isCombiningEnclosingKeycap(first) { return true }
+            if isCombining(first) { return true }
+            if (0xE0020...0xE007F).contains(first.value) { return true } // emoji tag 序列
+            if isRegionalIndicator(first) {
+                let prev = previous.unicodeScalars
+                return prev.count == 1 && isRegionalIndicator(prev.first!)
+            }
+            return false
+        }
+
+        private static func isCombining(_ s: UnicodeScalar) -> Bool {
+            let v = s.value
+            return (0x0300...0x036F).contains(v) || (0x1AB0...0x1AFF).contains(v)
+                || (0x1DC0...0x1DFF).contains(v) || (0x20D0...0x20FF).contains(v)
+                || (0xFE20...0xFE2F).contains(v)
+                || (0x1F3FB...0x1F3FF).contains(v) // emoji 肤色修饰
+        }
+
+        private static func isVariationSelector(_ s: UnicodeScalar) -> Bool {
+            (0xFE00...0xFE0F).contains(s.value) || (0xE0100...0xE01EF).contains(s.value)
+        }
+
+        private static func isEmojiModifier(_ s: UnicodeScalar) -> Bool {
+            (0x1F3FB...0x1F3FF).contains(s.value)
+        }
+
+        private static func isCombiningEnclosingKeycap(_ s: UnicodeScalar) -> Bool {
+            s.value == 0x20E3
+        }
+
+        private static func isRegionalIndicator(_ s: UnicodeScalar) -> Bool {
+            (0x1F1E6...0x1F1FF).contains(s.value)
+        }
+
+        /// Unicode Emoji_Presentation=Yes 的 BMP 码点；✓、✗、❤ 等默认文本呈现的符号不计宽，
+        /// 只有带 VS16（0xFE0F）时才按 emoji 占两列。
+        private static func isDefaultBMPEmoji(_ v: UInt32) -> Bool {
+            switch v {
+            case 0x231A...0x231B, 0x23E9...0x23EC, 0x23F0, 0x23F3, 0x23F8...0x23FA,
+                 0x25FD...0x25FE, 0x2614...0x2615, 0x2648...0x2653, 0x267F,
+                 0x2693, 0x26A1, 0x26AA...0x26AB, 0x26BD...0x26BE, 0x26C4...0x26C5,
+                 0x26CE, 0x26D4, 0x26EA, 0x26F2...0x26F3, 0x26F5, 0x26FA, 0x26FD,
+                 0x2705, 0x270A...0x270B, 0x2728, 0x274C, 0x274E, 0x2753...0x2755,
+                 0x2757, 0x2795...0x2797, 0x27B0, 0x27BF:
+                return true
+            default:
+                return false
+            }
+        }
+
+        private static func isEmojiPresentation(_ s: UnicodeScalar) -> Bool {
+            let v = s.value
+            return (0x1F300...0x1FAFF).contains(v)
+                || isDefaultBMPEmoji(v)
+                || (0x1F000...0x1F2FF).contains(s.value)
+                || s.value == 0x231A || s.value == 0x231B || (0x23E9...0x23F3).contains(v)
+                || (0x23F8...0x23FA).contains(v) || s.value == 0x23CF
+                || s.value == 0x24C2 || s.value == 0x25AA || s.value == 0x25AB
+                || s.value == 0x25B6 || s.value == 0x25C0 || (0x25FB...0x25FE).contains(v)
+                || s.value == 0x2934 || s.value == 0x2935 || (0x2B05...0x2B07).contains(v)
+                || s.value == 0x2B1B || s.value == 0x2B1C || s.value == 0x2B50 || s.value == 0x2B55
+                || s.value == 0x3030 || s.value == 0x303D || s.value == 0x3297 || s.value == 0x3299
+                || (0xFE0F == s.value)
+        }
+
+        private static func isEmojiBase(_ s: UnicodeScalar) -> Bool {
+            isEmojiPresentation(s) || (0x0023...0x0039).contains(s.value) || s.value == 0x00A9 || s.value == 0x00AE
+        }
+
+        private static func isWideOrFullwidth(_ s: UnicodeScalar) -> Bool {
+            let v = s.value
+            if (0x1100...0x115F).contains(v) || v == 0x2329 || v == 0x232A { return true }
+            if (0x2E80...0x303E).contains(v) || (0x3040...0xA4CF).contains(v) { return true }
+            if (0xAC00...0xD7A3).contains(v) || (0xF900...0xFAFF).contains(v) || (0xFE10...0xFE19).contains(v) { return true }
+            if (0xFE30...0xFE6F).contains(v) || (0xFF00...0xFF60).contains(v) || (0xFFE0...0xFFE6).contains(v) { return true }
+            if (0x1B000...0x1B2FF).contains(v) || (0x1F200...0x1F2FF).contains(v) || (0x20000...0x3FFFD).contains(v) { return true }
+            return false
         }
     }
 
@@ -125,6 +239,10 @@ public final class TermScreen {
     private var state: State = .normal
     private var csi = ""
     private var osc = ""
+    /// 跨 feed(Data) 调用缓存尚未完成的 UTF-8 序列字节。
+    private var pendingUTF8 = Data()
+    /// 最近写入的单元格，用于把跨块到达的组合标记/ZWJ 合并回前一个字素簇。
+    private var lastWritten: (row: Int, col: Int, width: Int)?
     /// 切到备用屏时保存主屏状态。
     private var savedMain: (lines: [[Cell]], cursorX: Int, cursorY: Int)?
 
@@ -143,6 +261,7 @@ public final class TermScreen {
         self.cols = cols
         self.rows = rows
         lines = Self.fit(lines, cols: cols, rows: rows)
+        for y in 0..<rows { normalizeWideContinuations(in: y) }
         if let main = savedMain {
             // 备用屏期间改变窗口大小：主屏缓冲也按新尺寸裁剪/扩展，避免退出备用屏后越界。
             savedMain = (Self.fit(main.lines, cols: cols, rows: rows),
@@ -153,6 +272,7 @@ public final class TermScreen {
         cursorY = min(cursorY, rows - 1)
         scrollTop = 0
         scrollBottom = rows - 1
+        lastWritten = nil
     }
 
     private static func fit(_ existing: [[Cell]], cols: Int, rows: Int) -> [[Cell]] {
@@ -175,8 +295,59 @@ public final class TermScreen {
 
     /// 输入一组字节（UTF-8 解码后逐字符解析）。
     public func feed(_ data: Data) {
-        let text = String(decoding: data, as: UTF8.self)
+        guard !data.isEmpty else { return }
+        if !pendingUTF8.isEmpty {
+            pendingUTF8.append(data)
+            let text = decodeCompleteUTF8(&pendingUTF8)
+            feed(text)
+            return
+        }
+        var buffer = data
+        let text = decodeCompleteUTF8(&buffer)
+        pendingUTF8 = buffer
         feed(text)
+    }
+
+    /// 只解码完整的 UTF-8 序列，把尾部不完整字节留在 buffer 中供下次拼接。
+    private func decodeCompleteUTF8(_ buffer: inout Data) -> String {
+        var complete = buffer
+        var cut = buffer.count
+        var i = 0
+        while i < buffer.count {
+            let b = buffer[i]
+            let length: Int
+            if b < 0x80 { length = 1 }
+            else if (b & 0xE0) == 0xC0 { length = 2 }
+            else if (b & 0xF0) == 0xE0 { length = 3 }
+            else if (b & 0xF8) == 0xF0 { length = 4 }
+            else { length = 1 } // 非法起始字节：按替换字符消费，避免卡住缓冲
+            if length > 1 {
+                // 后续字节必须是 10xxxxxx；否则这是截断的非法序列，只消费前导字节，
+                // 不能把紧随其后的 ESC/ASCII（如 0x1B）当作 UTF-8 续字节吞掉。
+                let available = min(length, buffer.count - i)
+                var valid = true
+                for k in 1..<available where (buffer[i + k] & 0xC0) != 0x80 {
+                    valid = false
+                    break
+                }
+                if !valid {
+                    i += 1
+                    continue
+                }
+                if i + length > buffer.count {
+                    cut = i
+                    break
+                }
+            }
+            i += length
+        }
+        if cut < buffer.count {
+            complete = buffer.prefix(cut)
+            buffer = Data(buffer[cut...])
+        } else {
+            buffer.removeAll(keepingCapacity: true)
+        }
+        return String(decoding: complete, as: UTF8.self)
     }
 
     public func feed(_ text: String) {
@@ -193,14 +364,14 @@ public final class TermScreen {
 
     private func handleControl(_ ch: Character) {
         switch ch {
-        case "\r": cursorX = 0
-        case "\n": newline()
-        case "\u{08}": cursorX = max(0, cursorX - 1)
-        case "\t": cursorX = min(cols - 1, (cursorX / 8 + 1) * 8)
+        case "\r": lastWritten = nil; cursorX = 0
+        case "\n": lastWritten = nil; newline()
+        case "\u{08}": lastWritten = nil; cursorX = max(0, cursorX - 1)
+        case "\t": lastWritten = nil; cursorX = min(cols - 1, (cursorX / 8 + 1) * 8)
         case "\u{07}": break
-        case "\u{7F}": break // DEL 不显示
+        case "\u{7F}": lastWritten = nil // DEL 不显示
         default:
-            if ch < "\u{20}" { return }
+            if ch < "\u{20}" { lastWritten = nil; return }
             put(ch)
         }
     }
@@ -242,7 +413,7 @@ public final class TermScreen {
         }
 
         switch ch {
-        case "\u{1B}": state = .escape
+        case "\u{1B}": lastWritten = nil; state = .escape
         default: handleControl(ch)
         }
     }
@@ -331,10 +502,75 @@ public final class TermScreen {
     }
 
     private func put(_ ch: Character) {
-        if cursorX >= cols { cursorX = 0; newline() }
-        lines[cursorY][cursorX] = Cell(ch: ch, fg: fg, bg: bg, fgColor: fgColor, bgColor: bgColor,
-                                        bold: bold, underline: underline, reverse: reverse)
-        cursorX += 1
+        if mergeWithLastWritten(ch) { return }
+        let measured = Cell.measureDisplayWidth(ch)
+        // 无处可附着的孤立组合标记/变体选择符不占格，避免覆盖当前单元格。
+        guard measured > 0 else { return }
+        let width = max(1, min(measured, 2))
+        if cursorX + width > cols {
+            cursorX = 0
+            newline()
+        }
+        for x in cursorX..<(cursorX + width) {
+            eraseWideChar(covering: x)
+        }
+        var cell = Cell(ch: ch, fg: fg, bg: bg, fgColor: fgColor, bgColor: bgColor,
+                        bold: bold, underline: underline, reverse: reverse)
+        cell.displayWidth = width
+        lines[cursorY][cursorX] = cell
+        for x in (cursorX + 1)..<min(cols, cursorX + width) {
+            var cont = Cell()
+            cont.isWideContinuation = true
+            cont.displayWidth = 0
+            lines[cursorY][x] = cont
+        }
+        lastWritten = (cursorY, cursorX, width)
+        cursorX += width
+    }
+
+    /// 跨 feed 拆分的字素簇（如 ZWJ emoji、带肤色/变体选择符/组合重音）到达时并回前一个单元格。
+    private func mergeWithLastWritten(_ ch: Character) -> Bool {
+        guard let last = lastWritten, last.row == cursorY, cursorX == last.col + last.width,
+              last.row >= 0, last.row < rows, last.col >= 0, last.col < cols else { return false }
+        let previous = lines[last.row][last.col]
+        guard !previous.isWideContinuation, previous.displayWidth == last.width,
+              Cell.isGraphemeExtender(ch, previous: previous.ch) else { return false }
+        let merged = Character(String(previous.ch) + String(ch))
+        let newWidth = max(1, min(Cell.measureDisplayWidth(merged), 2))
+        let delta = newWidth - last.width
+        if delta == 0 {
+            lines[last.row][last.col].ch = merged
+            return true
+        }
+        guard delta > 0, cursorX + delta <= cols else { return false }
+        lines[last.row][last.col].ch = merged
+        lines[last.row][last.col].displayWidth = newWidth
+        for x in (last.col + last.width)..<(last.col + newWidth) {
+            var cont = Cell()
+            cont.isWideContinuation = true
+            cont.displayWidth = 0
+            lines[last.row][x] = cont
+        }
+        lastWritten = (last.row, last.col, newWidth)
+        cursorX += delta
+        return true
+    }
+
+    /// 覆盖宽字符任一半时同时清掉另一半，避免留下孤立续格或半个字形。
+    private func eraseWideChar(covering x: Int) {
+        guard cursorY >= 0, cursorY < rows, x >= 0, x < cols else { return }
+        let cell = lines[cursorY][x]
+        if cell.isWideContinuation {
+            if x > 0, !lines[cursorY][x - 1].isWideContinuation, lines[cursorY][x - 1].displayWidth == 2 {
+                lines[cursorY][x - 1] = Cell()
+            }
+            lines[cursorY][x] = Cell()
+        } else if cell.displayWidth == 2 {
+            if x + 1 < cols, lines[cursorY][x + 1].isWideContinuation {
+                lines[cursorY][x + 1] = Cell()
+            }
+            lines[cursorY][x] = Cell()
+        }
     }
 
     // MARK: - CSI
@@ -400,16 +636,24 @@ public final class TermScreen {
         case "P": // DCH 删除字符
             let n = max(1, p(0, 1))
             for _ in 0..<n {
-                if cursorX < cols { lines[cursorY].remove(at: cursorX); lines[cursorY].append(Cell()) }
+                guard cursorX < cols, cursorY < rows else { break }
+                lines[cursorY].remove(at: cursorX)
+                lines[cursorY].append(Cell())
             }
+            normalizeWideContinuations(in: cursorY)
         case "@": // ICH 插入字符
             let n = max(1, p(0, 1))
             for _ in 0..<n {
-                if cursorX < cols { lines[cursorY].insert(Cell(), at: cursorX); lines[cursorY].removeLast() }
+                guard cursorX < cols, cursorY < rows else { break }
+                lines[cursorY].insert(Cell(), at: cursorX)
+                lines[cursorY].removeLast()
             }
+            normalizeWideContinuations(in: cursorY)
         case "X": // ECH 擦除字符
             let n = max(1, p(0, 1))
+            guard cursorY < rows else { break }
             for x in cursorX..<min(cols, cursorX + n) { lines[cursorY][x] = Cell() }
+            normalizeWideContinuations(in: cursorY)
         default: break
         }
     }
@@ -448,12 +692,14 @@ public final class TermScreen {
         cursorX = 0; cursorY = 0
         scrollTop = 0; scrollBottom = rows - 1
         isAlternateScreen = true
+        lastWritten = nil
     }
 
     private func leaveAlternateScreen(restoreCursor: Bool) {
         guard isAlternateScreen else { return }
         if let main = savedMain {
             lines = main.lines
+            for y in 0..<rows { normalizeWideContinuations(in: y) }
             if restoreCursor {
                 cursorX = min(cols - 1, max(0, main.cursorX))
                 cursorY = min(rows - 1, max(0, main.cursorY))
@@ -462,6 +708,7 @@ public final class TermScreen {
         savedMain = nil
         isAlternateScreen = false
         scrollTop = 0; scrollBottom = rows - 1
+        lastWritten = nil
     }
 
     // MARK: - SGR
@@ -581,15 +828,43 @@ public final class TermScreen {
 
     private func clearLine(_ mode: Int) {
         guard cursorY < rows else { return }
+        // 宽字符写到右边界后 cursorX 可以等于 cols，直接构造 cols...(cols-1) 会崩溃。
+        let x0 = min(max(cursorX, 0), cols - 1)
         let from: Int
         let to: Int
         switch mode {
-        case 0: from = cursorX; to = cols - 1
-        case 1: from = 0; to = cursorX
+        case 0: from = x0; to = cols - 1
+        case 1: from = 0; to = x0
         default: from = 0; to = cols - 1
         }
+        guard from <= to else { return }
         for x in from...to where x >= 0 && x < cols {
             lines[cursorY][x] = Cell()
+        }
+        normalizeWideContinuations(in: cursorY)
+    }
+
+    /// 行内插入/删除/擦除后重建宽字符占位，避免遗留孤立的续格或半个字符。
+    private func normalizeWideContinuations(in row: Int) {
+        guard row >= 0, row < rows else { return }
+        var x = 0
+        while x < cols {
+            let cell = lines[row][x]
+            if cell.isWideContinuation {
+                lines[row][x] = Cell()
+                x += 1
+                continue
+            }
+            if cell.displayWidth == 2 {
+                if x + 1 < cols, lines[row][x + 1].isWideContinuation {
+                    lines[row][x + 1].displayWidth = 0
+                    x += 2
+                    continue
+                }
+                // 宽字符被截断一半时整体擦除，而不是把半个字形压成单列。
+                lines[row][x] = Cell()
+            }
+            x += 1
         }
     }
 
@@ -599,7 +874,7 @@ public final class TermScreen {
     public var plainText: String {
         var out = ""
         for (i, line) in lines.enumerated() {
-            let text = String(line.map { $0.ch }).trimmingTrailingWhitespace
+            let text = Self.text(of: line)
             if !text.isEmpty || i == cursorY {
                 out += text + "\n"
             }
@@ -611,10 +886,15 @@ public final class TermScreen {
     public var fullText: String {
         var out = ""
         for line in scrollback {
-            out += String(line.map { $0.ch }).trimmingTrailingWhitespace + "\n"
+            out += Self.text(of: line) + "\n"
         }
         out += plainText
         return out
+    }
+
+    /// 纯文本视图跳过宽字符的占位续格，避免导出时在 CJK/emoji 后多出空格。
+    private static func text(of line: [Cell]) -> String {
+        String(line.compactMap { $0.isWideContinuation ? nil : $0.ch }).trimmingTrailingWhitespace
     }
 
     public func clear() {
@@ -624,6 +904,11 @@ public final class TermScreen {
         isAlternateScreen = false
         savedMain = nil
         scrollTop = 0; scrollBottom = rows - 1
+        pendingUTF8.removeAll()
+        lastWritten = nil
+        state = .normal
+        csi = ""
+        osc = ""
     }
 
     /// 清空滚动缓冲。
