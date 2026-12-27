@@ -145,6 +145,10 @@ public struct SessionService {
     /// 私钥路径选项键（非敏感，可随 TSV 保存）。
     public static let privateKeyPathOption = "mx.privateKeyPath"
 
+    /// 会话选项为 "1" 且无密码/私钥时使用 ssh-agent。
+
+    public static let sshAgentOption = "macxterm.ssh.agent"
+
     /// 为会话设置/更新密码（写入凭据存储，不写 TSV）。
     public func setPassword(_ password: String, forSession ident: String,
                             credentials: CredentialStore) throws {
@@ -202,6 +206,8 @@ public struct SessionService {
         } else if let path = privateKeyPath ?? session.options[Self.privateKeyPathOption], !path.isEmpty {
             let pass = try credentials.secret(kind: .keyPassphrase, forSession: key)
             auth = .privateKey(path: path, passphrase: pass)
+        } else if session.options[Self.sshAgentOption] == "1" {
+            auth = .sshAgent
         } else {
             auth = .custom
         }

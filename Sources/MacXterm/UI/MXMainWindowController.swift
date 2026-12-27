@@ -337,9 +337,16 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
     }
 
     private func connectSSH(_ session: Session) {
-        guard let config = try? service.sshConfig(forSession: session.path.key, credentials: KeychainCredentialStore()) else {
-            showAlert("请先为该 SSH 会话保存密码或私钥")
+        guard var config = try? service.sshConfig(forSession: session.path.key, credentials: KeychainCredentialStore()) else {
+            showAlert("请先为该 SSH 会话保存密码或私钥，或启动 ssh-agent")
             return
+        }
+        if config.authMethod == .custom {
+            guard let socket = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"], !socket.isEmpty else {
+                showAlert("该会话未保存密码或私钥，且未检测到 ssh-agent（SSH_AUTH_SOCK）")
+                return
+            }
+            config.authMethod = .sshAgent
         }
         guard let tab = tabManager.createTab(sessionPath: session.path) else { return }
         let pane = tab.activePaneID

@@ -32,12 +32,15 @@ public final class MXSFTPPanelView: NSView {
     private var remotePath = "."
     private var sessionGeneration: UInt64 = 0
     private var busy = false
+    /// 列目录进行中也占用互斥，避免与上传/下载并发或乱序回写。
+    private var listing = false
 
     private let modeControl = NSSegmentedControl()
     private let hostField = NSTextField()
     private let portField = NSTextField()
     private let userField = NSTextField()
     private let keyPathField = NSTextField()
+    private let agentCheck = NSButton(checkboxWithTitle: "使用 ssh-agent", target: nil, action: nil)
     private let pathField = NSTextField()
     private let statusLabel = NSTextField(labelWithString: "")
     private let progressIndicator = NSProgressIndicator()
@@ -115,6 +118,9 @@ public final class MXSFTPPanelView: NSView {
         addSubview(portField)
         addSubview(userField)
         addSubview(keyPathField)
+        agentCheck.font = MXTheme.font(size: 11)
+        agentCheck.toolTip = "通过 SSH_AUTH_SOCK 上的 ssh-agent 认证；未填写私钥路径时生效"
+        addSubview(agentCheck)
         addSubview(connectButton)
         addSubview(cancelButton)
 
@@ -191,6 +197,9 @@ public final class MXSFTPPanelView: NSView {
             field.layer?.borderColor = p.border.cgColor
         }
         statusLabel.textColor = p.secondary
+        agentCheck.attributedTitle = NSAttributedString(string: "使用 ssh-agent", attributes: [
+            .font: MXTheme.font(size: 11), .foregroundColor: p.treeText
+        ])
         for button in allButtons {
             style(button)
             button.layer?.backgroundColor = p.buttonFill.cgColor
@@ -230,6 +239,7 @@ public final class MXSFTPPanelView: NSView {
             y = rowY + 24
         }
         place(keyPathField, height: 20)
+        place(agentCheck, height: 20)
         // 取消与连接固定同一行，显隐不会推动下方动作按钮整行位移。
         if !connectButton.isHidden || !cancelButton.isHidden {
             let rowY = y
@@ -273,9 +283,10 @@ public final class MXSFTPPanelView: NSView {
         let isRemote = mode == .remote
         let connected = remoteClient?.isConnected ?? false
         modeControl.selectedSegment = isRemote ? 1 : 0
-        for view in [hostField, portField, userField, keyPathField, connectButton] {
+        for view in [hostField, portField, userField, keyPathField, agentCheck, connectButton] {
             view.isHidden = !isRemote
         }
+        agentCheck.isEnabled = !connected
         connectButton.title = connected ? "断开" : "连接"
         style(connectButton)
         hostField.isEnabled = !connected
@@ -416,6 +427,11 @@ public final class MXSFTPPanelView: NSView {
                                 privateKeyPassphrase: passphrase,
                                 connectTimeout: connectTimeout, idleTimeout: idleTimeout,
                                 retryCount: retryCount)
+        } else if agentCheck.state == .on {
+            // ssh-agent：不读取钥匙串密码，由系统 ssh 使用 SSH_AUTH_SOCK 认证。
+            config = SftpConfig(host: trimmedHost, port: port == 0 ? 22 : port,
+                                user: trimmedUser, connectTimeout: connectTimeout, idleTimeout: idleTimeout,
+                                retryCount: retryCount, useSSHAgent: true)
         } else {
             let password: String?
             if let provider {
@@ -448,6 +464,7 @@ public final class MXSFTPPanelView: NSView {
         let client = RemoteSftpClient(config: config)
         let confirm = MXSSHReconnectController.defaultHostKeyConfirmation(host: trimmedHost)
         client.hostKeyPolicy = .custom { key in confirm(HostKeyFingerprint.sha256(of: key)) }
+        client.hostKeyConfirmation = confirm
         client.resetCancellation()
         let generation = sessionGeneration
         busy = true
@@ -489,10 +506,12 @@ public final class MXSFTPPanelView: NSView {
     }
 
     public func reload(_ path: String) async {
-        guard !busy else {
+        guard !busy, !listing else {
             setStatus("请等待当前操作完成")
             return
         }
+        listing = true
+        defer { listing = false }
         let targetMode = mode
         guard let client = activeClient else {
             setStatus("请先连接远程 SFTP")
@@ -533,8 +552,9 @@ public final class MXSFTPPanelView: NSView {
                               client: SftpClientProtocol,
                               indeterminate: Bool,
                               refresh: Bool,
+                              resultNote: (@Sendable () -> String?)? = nil,
                               action: @escaping (SftpClientProtocol, ((Int64, Int64) -> Void)?) async throws -> Void) async {
-        guard !busy else {
+        guard !busy, !listing else {
             setStatus("请等待当前操作完成")
             return
         }
@@ -566,7 +586,7 @@ public final class MXSFTPPanelView: NSView {
             await MainActor.run {
                 guard self.sessionGeneration == generation else { return }
                 self.finishBusy()
-                self.setStatus("\(label)完成")
+                self.setStatus(resultNote?() ?? "\(label)完成")
             }
             if refresh, sessionGeneration == generation { await reload(currentPath) }
         } catch {
@@ -705,9 +725,14 @@ public final class MXSFTPPanelView: NSView {
         }
         Task {
             guard await runModal(panel) == .OK, let url = panel.url else { return }
+            let skipped = SftpSkipBox()
             await runOperation("上传 \(url.lastPathComponent)", client: client,
-                               indeterminate: false, refresh: mode == .remote) { client, progress in
-                try await SftpRecursiveTransfer.upload(url, client: client, into: destination, progress: progress)
+                               indeterminate: false, refresh: mode == .remote,
+                               resultNote: {
+                                   let count = skipped.value.count
+                                   return count == 0 ? nil : "上传完成，已跳过 \(count) 个符号链接"
+                               }) { client, progress in
+                skipped.set(try await SftpRecursiveTransfer.upload(url, client: client, into: destination, progress: progress))
             }
         }
     }
@@ -719,6 +744,10 @@ public final class MXSFTPPanelView: NSView {
         }
         guard let entry = selectedEntry() else {
             setStatus("请选择要下载的远程文件或目录")
+            return
+        }
+        if entry.isSymbolicLink {
+            setStatus("已跳过符号链接：\(entry.name)")
             return
         }
         if entry.isDirectory {
@@ -737,9 +766,14 @@ public final class MXSFTPPanelView: NSView {
                     setStatus("无法下载：\(error.localizedDescription)")
                     return
                 }
+                let skipped = SftpSkipBox()
                 await runOperation("下载目录 \(entry.name)", client: client,
-                                   indeterminate: false, refresh: false) { client, progress in
-                    try await SftpRecursiveTransfer.download(entry, client: client, into: target, progress: progress)
+                                   indeterminate: false, refresh: false,
+                                   resultNote: {
+                                       let count = skipped.value.count
+                                       return count == 0 ? nil : "下载完成，已跳过 \(count) 个符号链接"
+                                   }) { client, progress in
+                    skipped.set(try await SftpRecursiveTransfer.download(entry, client: client, into: target, progress: progress))
                 }
             }
         } else {
@@ -915,41 +949,62 @@ enum SftpRecursiveTransfer {
     }
 
     static func collectRemote(_ entry: SftpEntry, into localDir: URL,
-                              client: SftpClientProtocol) async throws -> (directories: [URL], files: [RemoteItem]) {
+                              client: SftpClientProtocol) async throws
+        -> (directories: [URL], files: [RemoteItem], skipped: [String]) {
+        // 符号链接一律不跟随：避免链接目标把内容或路径带出用户选定目录。
+        if entry.isSymbolicLink { throw MXSFTPPathError.symlink(entry.name) }
         if !entry.isDirectory {
-            return ([], [RemoteItem(remotePath: entry.path, localURL: localDir, size: entry.size)])
+            return ([], [RemoteItem(remotePath: entry.path, localURL: localDir, size: entry.size)], [])
         }
         let children = try await client.listDirectory(entry.path)
         var directories = [localDir]
         var files: [RemoteItem] = []
+        var skipped: [String] = []
         for child in children where child.name != "." && child.name != ".." {
             try Task.checkCancellation()
+            if child.isSymbolicLink {
+                skipped.append(child.name)
+                continue
+            }
             let target = try safeLocalURL(in: localDir, childName: child.name)
             let nested = try await collectRemote(child, into: target, client: client)
             directories.append(contentsOf: nested.directories)
             files.append(contentsOf: nested.files)
+            skipped.append(contentsOf: nested.skipped.map { child.name + "/" + $0 })
         }
-        return (directories, files)
+        return (directories, files, skipped)
     }
 
-    static func collectLocal(_ url: URL, into remoteDir: String) throws -> (directories: [String], files: [LocalItem]) {
+    static func collectLocal(_ url: URL, into remoteDir: String) throws
+        -> (directories: [String], files: [LocalItem], skipped: [String]) {
         let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        if attrs[.type] as? FileAttributeType == .typeSymbolicLink {
+            throw MXSFTPPathError.symlink(url.lastPathComponent)
+        }
         let isDirectory = attrs[.type] as? FileAttributeType == .typeDirectory
         let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
         let target = joined(remoteDir, url.lastPathComponent)
         if !isDirectory {
-            return ([], [LocalItem(localURL: url, remotePath: target, size: size)])
+            return ([], [LocalItem(localURL: url, remotePath: target, size: size)], [])
         }
         let children = try FileManager.default.contentsOfDirectory(atPath: url.path)
         var directories = [target]
         var files: [LocalItem] = []
+        var skipped: [String] = []
         for name in children.sorted() {
             try Task.checkCancellation()
-            let nested = try collectLocal(url.appendingPathComponent(name), into: target)
+            let childURL = url.appendingPathComponent(name)
+            let childAttrs = try FileManager.default.attributesOfItem(atPath: childURL.path)
+            if childAttrs[.type] as? FileAttributeType == .typeSymbolicLink {
+                skipped.append(name)
+                continue
+            }
+            let nested = try collectLocal(childURL, into: target)
             directories.append(contentsOf: nested.directories)
             files.append(contentsOf: nested.files)
+            skipped.append(contentsOf: nested.skipped.map { name + "/" + $0 })
         }
-        return (directories, files)
+        return (directories, files, skipped)
     }
 
     static func ensureRemoteDirectory(_ path: String, client: SftpClientProtocol) async throws {
@@ -961,8 +1016,10 @@ enum SftpRecursiveTransfer {
         }
     }
 
+    /// 递归下载，返回被跳过的符号链接名称列表（不跟随链接）。
+    @discardableResult
     static func download(_ entry: SftpEntry, client: SftpClientProtocol,
-                         into localDir: URL, progress: ((Int64, Int64) -> Void)?) async throws {
+                         into localDir: URL, progress: ((Int64, Int64) -> Void)?) async throws -> [String] {
         let plan = try await collectRemote(entry, into: localDir, client: client)
         for dir in plan.directories {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -977,10 +1034,13 @@ enum SftpRecursiveTransfer {
             completed += item.size
             accumulator.mark(completed)
         }
+        return plan.skipped
     }
 
+    /// 递归上传，返回被跳过的符号链接名称列表（不跟随链接）。
+    @discardableResult
     static func upload(_ url: URL, client: SftpClientProtocol,
-                       into remoteDir: String, progress: ((Int64, Int64) -> Void)?) async throws {
+                       into remoteDir: String, progress: ((Int64, Int64) -> Void)?) async throws -> [String] {
         let plan = try collectLocal(url, into: remoteDir)
         for dir in plan.directories {
             try Task.checkCancellation()
@@ -996,5 +1056,22 @@ enum SftpRecursiveTransfer {
             completed += item.size
             accumulator.mark(completed)
         }
+        return plan.skipped
+    }
+}
+
+/// 把递归传输中被跳过的符号链接数量从后台任务带回主线程。
+final class SftpSkipBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String] = []
+    func set(_ value: [String]) {
+        lock.lock()
+        items = value
+        lock.unlock()
+    }
+    var value: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
     }
 }

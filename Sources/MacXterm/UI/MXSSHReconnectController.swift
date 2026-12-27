@@ -33,6 +33,7 @@ public final class MXSSHReconnectController: @unchecked Sendable {
     private var approvedFingerprints: Set<String> = []
     private var connection: SSHConnection?
     private var session: SSHSession?
+    private var systemSession: SystemSSHSession?
 
     private var manager: ConnectionManager!
 
@@ -71,14 +72,17 @@ public final class MXSSHReconnectController: @unchecked Sendable {
         lock.lock()
         let oldSession = session
         let oldConnection = connection
+        let oldSystemSession = systemSession
         session = nil
         connection = nil
+        systemSession = nil
         lock.unlock()
-        guard oldSession != nil || oldConnection != nil else { return }
+        guard oldSession != nil || oldConnection != nil || oldSystemSession != nil else { return }
         // SSHConnection.close() 会阻塞等待 NIO closeFuture；deinit 可能发生在主线程，不能同步关闭。
         Task.detached {
             oldSession?.close()
             oldConnection?.close()
+            oldSystemSession?.close()
         }
     }
 
@@ -137,19 +141,33 @@ public final class MXSSHReconnectController: @unchecked Sendable {
     public func write(_ data: Data) {
         lock.lock()
         let shell = isStopped ? nil : session
+        let systemShell = isStopped ? nil : systemSession
         lock.unlock()
-        shell?.write(data: data)
+        if let shell {
+            shell.write(data: data)
+        } else {
+            systemShell?.write(data: data)
+        }
     }
 
     public func resize(cols: UInt16, rows: UInt16) {
         lock.lock()
         let shell = isStopped ? nil : session
+        let systemShell = isStopped ? nil : systemSession
         lock.unlock()
-        shell?.resize(cols: cols, rows: rows)
+        if let shell {
+            shell.resize(cols: cols, rows: rows)
+        } else {
+            systemShell?.resize(cols: cols, rows: rows)
+        }
     }
 
     private func performAttempt() async throws {
         let gen = try prepareAttempt()
+        if SystemSSHSupport.requiresSystemSSH(config.authMethod) {
+            try await openSystemConnection(gen: gen)
+            return
+        }
         // SSHConnection.connect / SSHSession.start 为阻塞调用，放到 detached 任务执行。
         try await Task.detached { [weak self] in
             guard let self else { throw SSHError.notConnected }
@@ -218,6 +236,124 @@ public final class MXSSHReconnectController: @unchecked Sendable {
         }
     }
 
+    /// 系统 ssh 路径：keyscan 取公钥 → 复用 hostKeyConfirmation 与已批准指纹缓存确认 → PTY 启动 ssh。
+    private func openSystemConnection(gen: UInt64) async throws {
+        guard SystemSSHSupport.systemSSHAuthentication(for: config.authMethod) != nil else {
+            throw SSHError.unsupported("该认证方式不支持系统 SSH")
+        }
+        guard isCurrent(gen) else { throw SSHError.notConnected }
+        closeCurrent()
+
+        let hostKeys = try await SystemSSHSupport.fetchHostKeys(config: config)
+        guard isCurrent(gen) else { throw SSHError.notConnected }
+        let approved = confirmSystemHostKeys(hostKeys, gen: gen)
+        guard isCurrent(gen) else { throw SSHError.notConnected }
+        guard approved else { throw SSHError.hostKeyRejected }
+
+        let shell = try SystemSSHSession(config: config, hostKeys: hostKeys)
+        shell.onOutput = { [weak self] data in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isCurrent(gen) else { return }
+                self.onOutput?(data)
+            }
+        }
+        shell.onExit = { [weak self, weak shell] status in
+            DispatchQueue.main.async { [weak self, weak shell] in
+                guard let self, self.isCurrent(gen) else { return }
+                self.onExit?(status)
+                // 未认证即退出属于连接阶段失败：performAttempt 抛出映射后的 SSHError，由 ConnectionManager 计入尝试次数并重试。
+                // 已认证后的退出（含退出码 0）沿用现有语义：通知 onExit 后经 connectionLost 进入自动重连。
+                guard shell?.isAuthenticated == true else { return }
+                let reason = shell?.exitError?.localizedDescription ?? "SSH 会话已退出"
+                self.handleSystemDisconnect(reason, gen: gen)
+            }
+        }
+        setSystemSession(shell)
+        do {
+            try shell.start(cols: cols, rows: rows)
+        } catch {
+            closeCurrent()
+            throw error
+        }
+        // 系统 ssh 在 spawn 后异步认证：等待 ssh -v 的 "Authenticated to ..." 标记或进程提前退出。
+        let deadline = Date().addingTimeInterval(max(5.0, min(config.timeout, 120.0) * 2.0 + 2.0))
+        while isCurrent(gen), shell.isRunning, !shell.isAuthenticated {
+            if Date() >= deadline {
+                _ = claimDisconnect(gen)
+                closeCurrent()
+                throw SSHError.connectFailed("SSH 连接或认证超时")
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        guard isLive(gen) else {
+            closeCurrent()
+            throw SSHError.notConnected
+        }
+        guard shell.isAuthenticated else {
+            let error = shell.exitError ?? SSHError.connectFailed("SSH 连接在认证完成前关闭")
+            closeCurrent()
+            throw error
+        }
+        // 认证成功但进程可能立刻退出并已 claimDisconnect：仍返回成功让 ConnectionManager 记为 connected，
+        // 再由 handleSystemDisconnect 的等待循环转入 connectionLost。
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isCurrent(gen) else { return }
+            self.onConnected?()
+        }
+    }
+
+    private func setSystemSession(_ shell: SystemSSHSession?) {
+        lock.lock()
+        systemSession = shell
+        lock.unlock()
+    }
+
+    /// 对 keyscan 返回的整组主机密钥只弹一次确认；全部指纹已缓存时不再弹窗。批准后逐个写入现有指纹缓存。
+    private func confirmSystemHostKeys(_ hostKeys: [HostKeyLine], gen: UInt64) -> Bool {
+        guard isCurrent(gen), !hostKeys.isEmpty else { return false }
+        let cacheKeys = hostKeys.map { "\(config.host):\(config.port):\($0.fingerprint)" }
+        lock.lock()
+        let allCached = cacheKeys.allSatisfy { approvedFingerprints.contains($0) }
+        lock.unlock()
+        if allCached { return true }
+        let display = hostKeys.map { "\($0.keyType) \($0.fingerprint)" }.joined(separator: "\n")
+        let approved: Bool
+        if Thread.isMainThread {
+            approved = hostKeyConfirmation(display)
+        } else {
+            var result = false
+            DispatchQueue.main.sync { result = hostKeyConfirmation(display) }
+            approved = result
+        }
+        guard isCurrent(gen) else { return false }
+        if approved {
+            lock.lock()
+            for key in cacheKeys { approvedFingerprints.insert(key) }
+            lock.unlock()
+        }
+        return approved
+    }
+
+    /// 系统 ssh 退出后的重连：先等待本次 performAttempt 被 ConnectionManager 记为 connected，再通知 connectionLost。
+    private func handleSystemDisconnect(_ reason: String, gen: UInt64) {
+        guard claimDisconnect(gen) else { return }
+        Task.detached { [weak self] in
+            guard let self else { return }
+            for _ in 0..<200 {
+                guard self.isLive(gen) else { return }
+                if self.manager.state == .connected { break }
+                if case .connecting = self.manager.state {
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                    continue
+                }
+                break
+            }
+            guard self.isLive(gen) else { return }
+            self.closeCurrent()
+            self.manager.connectionLost(reason)
+        }
+    }
+
     private func hostKeyPolicy(gen: UInt64) -> HostKeyPolicy {
         .custom { [weak self] key in
             guard let self else { return false }
@@ -274,11 +410,14 @@ public final class MXSSHReconnectController: @unchecked Sendable {
         lock.lock()
         let oldSession = session
         let oldConnection = connection
+        let oldSystemSession = systemSession
         session = nil
         connection = nil
+        systemSession = nil
         lock.unlock()
         oldSession?.close()
         oldConnection?.close()
+        oldSystemSession?.close()
     }
 
     private func currentConnection() -> SSHConnection? {

@@ -598,14 +598,14 @@ final class MXUITests: XCTestCase {
         }
         XCTAssertEqual(visible("连接")?.frame.height, 24)
         XCTAssertEqual(visible("下载")?.frame.height, 24)
-        XCTAssertEqual(visible("下载")?.frame.minY, 154)
-        XCTAssertEqual(visible("新建目录")?.frame.minY, 182)
-        XCTAssertEqual(visible("重命名")?.frame.minY, 182)
-        XCTAssertEqual(visible("删除")?.frame.minY, 210)
-        XCTAssertEqual(visible("刷新")?.frame.minY, 210)
+        XCTAssertEqual(visible("下载")?.frame.minY, 178)
+        XCTAssertEqual(visible("新建目录")?.frame.minY, 206)
+        XCTAssertEqual(visible("重命名")?.frame.minY, 206)
+        XCTAssertEqual(visible("删除")?.frame.minY, 234)
+        XCTAssertEqual(visible("刷新")?.frame.minY, 234)
         XCTAssertEqual(visible("上传")?.isEnabled, false)
         let scroll = panel.subviews.compactMap { $0 as? NSScrollView }.first
-        XCTAssertGreaterThanOrEqual(scroll?.frame.minY ?? 0, 238)
+        XCTAssertGreaterThanOrEqual(scroll?.frame.minY ?? 0, 262)
         if let scroll = scroll, let scrollIndex = panel.subviews.firstIndex(of: scroll) {
             for button in buttons where !button.isHidden {
                 if let index = panel.subviews.firstIndex(of: button) {

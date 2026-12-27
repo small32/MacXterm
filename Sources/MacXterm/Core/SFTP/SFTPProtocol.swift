@@ -23,6 +23,7 @@ public enum SFTPPacketType: UInt8, Sendable {
     case rename = 18
     case readlink = 19
     case symlink = 20
+    case extended = 200
     // 服务端 → 客户端
     case version = 2
     case status = 101
@@ -209,6 +210,11 @@ public enum SFTPWire {
 
     public static func encodeRename(id: UInt32, from: String, to: String) -> Data {
         encodeFrame(.rename, uint32(id) + string(from) + string(to))
+    }
+
+    /// OpenSSH posix-rename@openssh.com：原子覆盖已存在的目标文件。
+    public static func encodePosixRename(id: UInt32, from: String, to: String) -> Data {
+        encodeFrame(.extended, uint32(id) + string("posix-rename@openssh.com") + string(from) + string(to))
     }
 
     public static func encodeLStat(id: UInt32, path: String) -> Data {

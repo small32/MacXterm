@@ -1,6 +1,11 @@
 import AppKit
 import Foundation
 
+// askpass 子模式：必须在任何 AppKit / NSApplication 初始化之前读取口令并退出。
+if SystemSSHSupport.isAskpassInvocation {
+    SystemSSHSupport.runAskpassFromEnvironmentAndExit()
+}
+
 private var guiDelegate: MXAppDelegate?
 
 @MainActor

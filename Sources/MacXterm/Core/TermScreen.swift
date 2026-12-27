@@ -87,7 +87,8 @@ public final class TermScreen {
             self.displayWidth = Self.measureDisplayWidth(ch)
         }
 
-        /// 估算字符在等宽终端网格中的列宽：CJK 全角、emoji 与组合标记按终端常见规则处理。
+        /// 计算字符在等宽终端网格中的列宽：emoji 与 East Asian Wide/Fullwidth 占 2 列，其余（含 Ambiguous）占 1 列。
+        /// 宽度数据来自 `TermWidthTable`（Unicode Emoji_Presentation + East_Asian_Width 完整表）。
         public static func measureDisplayWidth(_ ch: Character) -> Int {
             let scalars = ch.unicodeScalars
             guard let base = scalars.first else { return 0 }
@@ -99,15 +100,17 @@ public final class TermScreen {
                 for scalar in scalars where isRegionalIndicator(scalar) { pairs += 1 }
                 return pairs >= 2 ? 2 : 1
             }
-            if isEmojiBase(base) {
-                // ZWJ 序列、肤色修饰、keycap 等组合 emoji 整体计 2 列。
-                if scalars.contains(where: { $0.value == 0x200D || isEmojiModifier($0) || isCombiningEnclosingKeycap($0) }) {
-                    return 2
-                }
-                // 仅当后续没有 ZWJ/修饰符号时按单个字形宽度判断。
+            // VS16 请求 emoji 呈现：✓、❤、⏭、🌡 等默认文本字符带 VS16 后整体占 2 列。
+            if scalars.contains(where: { $0.value == 0xFE0F }) { return 2 }
+            // 以 emoji 字符为基底的 ZWJ 序列、肤色修饰、keycap 组合整体占 2 列。
+            if scalars.contains(where: { $0.value == 0x200D || isEmojiModifier($0) || isCombiningEnclosingKeycap($0) }),
+               TermWidthTable.isEmoji(base) {
+                return 2
             }
-            let hasEmojiPresentation = scalars.contains { isEmojiPresentation($0) }
-            return isWideOrFullwidth(base) || hasEmojiPresentation ? 2 : 1
+            // Emoji_Presentation=Yes 的字符（含字素中附带的 emoji 呈现字符）占 2 列。
+            if scalars.contains(where: { TermWidthTable.isEmojiPresentation($0) }) { return 2 }
+            // 其余按 East_Asian_Width：仅 W/F 占 2 列；Ambiguous 与 Narrow/Neutral/Halfwidth 占 1 列。
+            return TermWidthTable.isWideOrFullwidth(base) ? 2 : 1
         }
 
         /// 判断 ch 是否是紧邻前一个字形时应合并的扩展部分（组合标记、VS、ZWJ、肤色、keycap、成对国旗）。
@@ -148,51 +151,6 @@ public final class TermScreen {
 
         private static func isRegionalIndicator(_ s: UnicodeScalar) -> Bool {
             (0x1F1E6...0x1F1FF).contains(s.value)
-        }
-
-        /// Unicode Emoji_Presentation=Yes 的 BMP 码点；✓、✗、❤ 等默认文本呈现的符号不计宽，
-        /// 只有带 VS16（0xFE0F）时才按 emoji 占两列。
-        private static func isDefaultBMPEmoji(_ v: UInt32) -> Bool {
-            switch v {
-            case 0x231A...0x231B, 0x23E9...0x23EC, 0x23F0, 0x23F3, 0x23F8...0x23FA,
-                 0x25FD...0x25FE, 0x2614...0x2615, 0x2648...0x2653, 0x267F,
-                 0x2693, 0x26A1, 0x26AA...0x26AB, 0x26BD...0x26BE, 0x26C4...0x26C5,
-                 0x26CE, 0x26D4, 0x26EA, 0x26F2...0x26F3, 0x26F5, 0x26FA, 0x26FD,
-                 0x2705, 0x270A...0x270B, 0x2728, 0x274C, 0x274E, 0x2753...0x2755,
-                 0x2757, 0x2795...0x2797, 0x27B0, 0x27BF:
-                return true
-            default:
-                return false
-            }
-        }
-
-        private static func isEmojiPresentation(_ s: UnicodeScalar) -> Bool {
-            let v = s.value
-            return (0x1F300...0x1FAFF).contains(v)
-                || isDefaultBMPEmoji(v)
-                || (0x1F000...0x1F2FF).contains(s.value)
-                || s.value == 0x231A || s.value == 0x231B || (0x23E9...0x23F3).contains(v)
-                || (0x23F8...0x23FA).contains(v) || s.value == 0x23CF
-                || s.value == 0x24C2 || s.value == 0x25AA || s.value == 0x25AB
-                || s.value == 0x25B6 || s.value == 0x25C0 || (0x25FB...0x25FE).contains(v)
-                || s.value == 0x2934 || s.value == 0x2935 || (0x2B05...0x2B07).contains(v)
-                || s.value == 0x2B1B || s.value == 0x2B1C || s.value == 0x2B50 || s.value == 0x2B55
-                || s.value == 0x3030 || s.value == 0x303D || s.value == 0x3297 || s.value == 0x3299
-                || (0xFE0F == s.value)
-        }
-
-        private static func isEmojiBase(_ s: UnicodeScalar) -> Bool {
-            isEmojiPresentation(s) || (0x0023...0x0039).contains(s.value) || s.value == 0x00A9 || s.value == 0x00AE
-        }
-
-        private static func isWideOrFullwidth(_ s: UnicodeScalar) -> Bool {
-            let v = s.value
-            if (0x1100...0x115F).contains(v) || v == 0x2329 || v == 0x232A { return true }
-            if (0x2E80...0x303E).contains(v) || (0x3040...0xA4CF).contains(v) { return true }
-            if (0xAC00...0xD7A3).contains(v) || (0xF900...0xFAFF).contains(v) || (0xFE10...0xFE19).contains(v) { return true }
-            if (0xFE30...0xFE6F).contains(v) || (0xFF00...0xFF60).contains(v) || (0xFFE0...0xFFE6).contains(v) { return true }
-            if (0x1B000...0x1B2FF).contains(v) || (0x1F200...0x1F2FF).contains(v) || (0x20000...0x3FFFD).contains(v) { return true }
-            return false
         }
     }
 

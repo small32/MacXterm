@@ -82,7 +82,7 @@
 
 **验收**：真实 shell 会话可交互；resize 后内容不错位；测试覆盖新增解析分支。
 
-**状态：已完成**。`TermScreen` 支持 16/256/真彩色（`TermColor`，含冒号子参数 SGR）、scrollback（默认 1000 行，`ED 3` 清空）、备用屏（1049/1047/1048）、滚动区域（DECSTBM）、插入/删除行与字符（IL/DL/ICH/DCH/ECH）、光标可见性、鼠标模式（1000/1002/1003/1006/1015）解析与鼠标事件编码（`encodeMouseEvent`）、OSC 52 剪贴板写入回调；并修复了 CRLF 被 Swift 当成单个 Character 导致换行失效的潜伏 bug。`PtySession` 给子进程设置 TERM=xterm-256color / COLORTERM=truecolor，resize 经 TIOCSWINSZ 发送 SIGWINCH（实测 zsh trap 可收到），新增 NSPasteboard 剪贴板读写。真实 shell 验证：ls -G 产生彩色单元、vim 进入/退出备用屏并成功写入文件、top 显示进程表、resize 前后 stty size 正确（30x100 → 40x120）。未覆盖：宽字符/组合 emoji 的单格显示、鼠标悬停未实现、剪贴板仅纯文本。
+**状态：已完成**。`TermScreen` 支持 16/256/真彩色（`TermColor`，含冒号子参数 SGR）、scrollback（默认 1000 行，`ED 3` 清空）、备用屏（1049/1047/1048）、滚动区域（DECSTBM）、插入/删除行与字符（IL/DL/ICH/DCH/ECH）、光标可见性、鼠标模式（1000/1002/1003/1006/1015）解析与鼠标事件编码（`encodeMouseEvent`）、OSC 52 剪贴板写入回调；并修复了 CRLF 被 Swift 当成单个 Character 导致换行失效的潜伏 bug。`PtySession` 给子进程设置 TERM=xterm-256color / COLORTERM=truecolor，resize 经 TIOCSWINSZ 发送 SIGWINCH（实测 zsh trap 可收到），新增 NSPasteboard 剪贴板读写。真实 shell 验证：ls -G 产生彩色单元、vim 进入/退出备用屏并成功写入文件、top 显示进程表、resize 前后 stty size 正确（30x100 → 40x120）。宽字符/组合 emoji 已由后续补齐（Unicode 16.0.0 生成宽度表）。未覆盖：鼠标悬停未实现、剪贴板仅纯文本。
 
 ---
 
@@ -117,7 +117,7 @@
 
 **功能层已实现**：`TabManager` 按窗格 UUID 管理本地 PTY，每个标签独立绑定 `SessionPath`。实测嵌套分屏、定向写入、关闭折叠、自然退出和并发关闭，使用 `waitpid` 的 `ECHILD` 核实子进程已回收。
 
-**UI 状态**：主界面已接 `TabManager` 与 `MXTerminalSplitView`，支持新建标签、水平分屏、标签切换、关闭当前标签（⌘W）与按窗格 UUID 路由输入/resize；支持水平（⌘D）与垂直（⇧⌘D）分屏、标签关闭按钮；UI 兼容测试 34 项通过，真实 GUI 已验证本地终端输入回显、选区复制、宽字符与垂直分屏。
+**UI 状态**：主界面已接 `TabManager` 与 `MXTerminalSplitView`，支持新建标签、水平分屏、标签切换、关闭当前标签（⌘W）与按窗格 UUID 路由输入/resize；支持水平（⌘D）与垂直（⇧⌘D）分屏、标签关闭按钮；UI 兼容测试 34 项通过，真实 GUI 已验证本地终端输入回显、选区复制、宽字符与垂直分屏。SFTP 面板新增「使用 ssh-agent」复选框，布局由 UI 兼容测试断言。
 
 ---
 
@@ -155,11 +155,11 @@
 
 **目标**：按 `pixel-spec.md` 实现 MobaXterm 风格 macOS 原生主界面，代码位于 `Sources/MacXterm/UI/`。
 
-**阶段结果**：13 个 Swift 文件已落地。`main.swift` 无参数启动 `NSApplication` + `MXAppDelegate` → `MXMainWindowController`，打包的 `MacXterm.app` 与 `swift run MacXterm` 共用该入口。深色基准与 `MXTheme` 深浅色 token（菜单/⌘T 切换）；原生透明标题栏预留 28px 交通灯空间、屏幕顶部 App 菜单、系统 overlay 滚动条；工具栏、标签栏（快速连接 `user@host`）、会话树、主页（最近 9 个会话与搜索）、`MXTerminalView`/`MXTerminalSplitView` 终端与分屏、`MXSFTPPanelView` 本地/远程文件浏览与传输、`MXStatusBarView` 状态栏均已实现。连接点：`SessionService` + `KeychainCredentialStore`、`TabManager`/`PtySession`、`MXSSHReconnectController`（`SSHConnection`/`SSHSession` + `ConnectionManager` 自动重连，首次主机密钥 `NSAlert` 指纹确认）、`RDPClient` + `RDPCertificateAlert`、`LocalSftpClient` / `RemoteSftpClient`。
+**阶段结果**：13 个 Swift 文件已落地。`main.swift` 无参数启动 `NSApplication` + `MXAppDelegate` → `MXMainWindowController`，打包的 `MacXterm.app` 与 `swift run MacXterm` 共用该入口。深色基准与 `MXTheme` 深浅色 token（菜单/⌘T 切换）；原生透明标题栏预留 28px 交通灯空间、屏幕顶部 App 菜单、系统 overlay 滚动条；工具栏、标签栏（快速连接 `user@host`）、会话树、主页（最近 9 个会话与搜索）、`MXTerminalView`/`MXTerminalSplitView` 终端与分屏、`MXSFTPPanelView` 本地/远程文件浏览与传输、`MXStatusBarView` 状态栏均已实现。连接点：`SessionService` + `KeychainCredentialStore`、`TabManager`/`PtySession`、`MXSSHReconnectController`（`SSHConnection`/`SSHSession` + `ConnectionManager` 自动重连，首次主机密钥 `NSAlert` 指纹确认）、`RDPClient` + `RDPCertificateAlert`、`LocalSftpClient` / `RemoteSftpClient`。SSH 终端与 SFTP 的 RSA 私钥、ssh-agent、bcrypt 加密私钥认证经系统 `/usr/bin/ssh` 回退（`SystemSSHSession` / `SystemSSHSftpTransport`，主机密钥原生确认 + 临时 known_hosts，askpass 一次性 socket）；SFTP 支持符号链接跳过、`.macxterm-part` 断点续传（仅普通且小于待传文件的临时文件）、优先 posix-rename 的原子替换与备份-回滚回退、失败/取消清理；终端宽度由生成的 Unicode 16.0.0 表给出。
 
-**验收状态**：UI 兼容测试 34 项通过，全套 179 项 0 失败；真实 GUI 已验证入口、布局、主题切换、⌘T 快捷键、终端输入与选区复制、SFTP 本地/远程面板及长尾面板层级；打包与 ad-hoc 签名验证通过。像素叠图比对因仓库无参考截图未做，不宣称视觉对齐达标。
+**验收状态**：UI 兼容测试 34 项通过，全套 217 项 0 失败（默认跳过 16 项回环/硬件依赖，启用后仅跳过物理串口 1 项）；`SFTPSshdIntegrationTests` 在隔离 sshd/sftp-server 上实测 12 项（含 RSA、bcrypt askpass、错误口令映射、ssh-agent、主机密钥拒绝、续传/清理/原子覆盖、符号链接跳过、终端交互 shell RSA/bcrypt、旧临时文件大于本地时重写、非普通文件临时路径拒绝、非首选 pinned 拒绝）；`TermWidthTests` 18 项、`SystemSSHTests` 均通过。真实 GUI 已验证入口、布局、主题切换、⌘T 快捷键、终端输入与选区复制、SFTP 本地/远程面板及长尾面板层级；打包与 ad-hoc 签名验证通过。像素叠图比对因仓库无参考截图未做，不宣称视觉对齐达标。
 
-**未覆盖**：SSH RSA 私钥与 ssh-agent 已具备解析/签名客户端但未接入 NIOSSH 认证（bcrypt 加密私钥未实现）；远程 SFTP 不处理符号链接与断点续传；VNC 高级编码（Tight/ZRLE/Hextile）与滚轮；ZModem 未直连 SSH 通道；像素叠图比对。
+**未覆盖**：NIOSSH 纯 Swift 路径本身仍不支持 RSA/agent/bcrypt（自动走系统 ssh，不读用户 ssh_config，ProxyJump 不生效）；SFTP 续传只比较大小不做内容校验，标准 RENAME 的备份-回滚回退非原子且断线可能遗留备份，同名既有普通 `.macxterm-part` 视为续传片段，符号链接一律跳过；VNC 高级编码（Tight/ZRLE/Hextile）与滚轮；ZModem 未直连 SSH 通道；像素叠图比对。
 
 ---
 
