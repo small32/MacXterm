@@ -32,6 +32,10 @@ public final class MXTerminalView: NSView {
         let session: ZModemAutoSession
     }
     private var activeZModem: ActiveZModem?
+    private var zModemInboundScanner = ZModemInboundTerminationScanner()
+    private var zModemOutboundGate = ZModemOutboundTailGate(direction: .receive)
+    /// 对端 ZFIN 之后到达的入站字节（shell 提示符、可能的迟到尾包/下一轮命令输出）；会话结束时经尾包过滤窗回放。
+    private var pendingZModemPostPeerData = Data()
     private var nextZModemID: UInt64 = 0
     private var zModemRouter = ZModemStreamRouter()
     private var lastCols = 0
@@ -88,7 +92,24 @@ public final class MXTerminalView: NSView {
             return
         }
         if let active = activeZModem {
-            active.session.enqueueFromPeer(data)
+            if zModemOutboundGate.peerDone {
+                // 对端已发终止帧；本地引擎仍可能等待其后的 OO/尾帧才能收尾，继续完整喂给引擎；
+                // 同时镜像缓存这些字节（shell 提示符/迟到尾包），会话结束后再回放到终端。
+                pendingZModemPostPeerData.append(data)
+                active.session.enqueueFromPeer(data)
+                return
+            }
+            let scanned = zModemInboundScanner.consume(data)
+            if scanned.newlyTerminated {
+                // 必须在把终止帧交给引擎前闭合出站闸门：引擎收到后产生的应答/重复尾帧都会经过闸门。
+                zModemOutboundGate.markPeerDone()
+            }
+            if !scanned.forward.isEmpty {
+                active.session.enqueueFromPeer(scanned.forward)
+            }
+            if !scanned.after.isEmpty {
+                pendingZModemPostPeerData.append(scanned.after)
+            }
             return
         }
         handleZModemEvents(zModemRouter.consume(data))
@@ -156,6 +177,9 @@ public final class MXTerminalView: NSView {
         zModemTailGeneration &+= 1
         nextZModemID &+= 1
         let id = nextZModemID
+        zModemInboundScanner.reset()
+        zModemOutboundGate = ZModemOutboundTailGate(direction: direction)
+        pendingZModemPostPeerData.removeAll(keepingCapacity: false)
         let session = ZModemAutoSession(
             direction: direction,
             configuration: zModemConfiguration,
@@ -193,10 +217,24 @@ public final class MXTerminalView: NSView {
         zModemTransportLossGeneration &+= 1
     }
 
-    /// readForPeer 产出的协议数据仍经上层注入的远端写回闭包发送。
+    /// readForPeer 产出的协议数据经出站闸门过滤后写回；对端结束后只放行一个必需的收尾帧，
+    /// 避免本地 lrzsz 连发的重复 ZFIN/OO 在远端 shell 恢复 tty 后变成命令输入或污染历史。
     private func forwardZModemOutput(_ data: Data, id: UInt64) {
         guard activeZModem?.id == id else { return }
-        onInput?(data)
+        let filtered = zModemOutboundGate.consume(data)
+        guard !filtered.isEmpty else { return }
+        onInput?(filtered)
+    }
+
+    /// 把对端终止帧之后缓存的内容（shell 提示符等）通过尾包路由回放；普通文本立即渲染，迟到协议尾包被过滤。
+    private func replayPendingPostPeerOutput(at now: TimeInterval) {
+        guard !pendingZModemPostPeerData.isEmpty else { return }
+        let mirrored = pendingZModemPostPeerData
+        pendingZModemPostPeerData.removeAll(keepingCapacity: false)
+        // 协议尾控制（OO/重复 ZFIN/CAN/换行）在镜像里直接丢弃；只把提示符等普通内容交给尾包窗口。
+        let data = ZModemInboundTerminationScanner.trimmingLeadingProtocolTail(mirrored)
+        guard !data.isEmpty else { return }
+        handleZModemEvents(zModemRouter.consume(data, at: now))
     }
 
     private func finishZModem(_ outcome: ZModemAutoOutcome, id: UInt64) {
@@ -210,8 +248,10 @@ public final class MXTerminalView: NSView {
         case .receive: context = completed ? .receiveCompleted : .receiveInterrupted
         case .send: context = completed ? .sendCompleted : .sendInterrupted
         }
-        zModemRouter.beginTailFilter(at: zModemNow(), timing: zModemTailTiming, context: context)
-        scheduleZModemTailExpiry()
+        let now = zModemNow()
+        zModemRouter.beginTailFilter(at: now, timing: zModemTailTiming, context: context)
+        replayPendingPostPeerOutput(at: now)
+        if zModemRouter.isFilteringTail { scheduleZModemTailExpiry() }
         let status: String
         switch outcome {
         case .completed(let files):
@@ -250,9 +290,12 @@ public final class MXTerminalView: NSView {
         activeZModem = nil
         cancelPendingTransportLoss()
         let context: ZModemTailContext = active.direction == .receive ? .receiveInterrupted : .sendInterrupted
-        zModemRouter.beginTailFilter(at: zModemNow(), timing: zModemTailTiming, context: context)
-        scheduleZModemTailExpiry()
-        if let onInput { onInput(ZModemAutoSession.abortSequence) }
+        let now = zModemNow()
+        zModemRouter.beginTailFilter(at: now, timing: zModemTailTiming, context: context)
+        replayPendingPostPeerOutput(at: now)
+        if zModemRouter.isFilteringTail { scheduleZModemTailExpiry() }
+        // 对端已发 ZFIN 说明远端程序结束、tty 可能已回到 shell；此时再发 CAN 会污染输入，只需取消本地引擎。
+        if let onInput, !zModemOutboundGate.peerDone { onInput(ZModemAutoSession.abortSequence) }
         active.session.cancel()
         updateZModemStatus("ZModem 传输已取消")
     }
@@ -284,9 +327,11 @@ public final class MXTerminalView: NSView {
         activeZModem = nil
         cancelPendingTransportLoss()
         let context: ZModemTailContext = active.direction == .receive ? .receiveInterrupted : .sendInterrupted
-        zModemRouter.beginTailFilter(at: zModemNow(), timing: zModemTailTiming, context: context)
-        scheduleZModemTailExpiry()
-        if let onInput { onInput(ZModemAutoSession.abortSequence) }
+        let now = zModemNow()
+        zModemRouter.beginTailFilter(at: now, timing: zModemTailTiming, context: context)
+        replayPendingPostPeerOutput(at: now)
+        if zModemRouter.isFilteringTail { scheduleZModemTailExpiry() }
+        if let onInput, !zModemOutboundGate.peerDone { onInput(ZModemAutoSession.abortSequence) }
         active.session.cancel()
         if let reason {
             updateZModemStatus("ZModem 已取消：\(reason)")
@@ -303,7 +348,9 @@ public final class MXTerminalView: NSView {
         zModemTailWorkItem = nil
         zModemTailGeneration &+= 1
         zModemRouter.reset()
-        if let onInput { onInput(ZModemAutoSession.abortSequence) }
+        pendingZModemPostPeerData.removeAll(keepingCapacity: false)
+        zModemInboundScanner.reset()
+        if let onInput, !zModemOutboundGate.peerDone { onInput(ZModemAutoSession.abortSequence) }
         active.session.cancel()
     }
 

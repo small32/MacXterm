@@ -1,0 +1,364 @@
+import AppKit
+import Foundation
+import XCTest
+@testable import MacXterm
+
+private let zltZFIN = Data("**".utf8) + Data([0x18, 0x42]) + Data("0800000000022d".utf8) + Data([0x0D, 0x8A])
+private let zltOO = Data("OO".utf8)
+private let zltPrompt = Data("small32@host transfer % ".utf8)
+
+/// 入站终止帧扫描器与出站尾帧闸门的纯状态机测试。
+final class ZModemTailPolicyTests: XCTestCase {
+    func testInboundScannerDetectsRealZFINAcrossEveryChunkingAndMirrorsSuffixOnly() {
+        let full = zltZFIN + zltOO + zltPrompt
+        for split in 0...full.count {
+            for pieces in [[full.prefix(split), full.dropFirst(split)]] + [[full.prefix(1), full.dropFirst(1).prefix(1), full.dropFirst(2)]] {
+                var scanner = ZModemInboundTerminationScanner()
+                var forwarded = Data()
+                var mirrored = Data()
+                var terminations = 0
+                for piece in pieces where !piece.isEmpty {
+                    let result = scanner.consume(Data(piece))
+                    forwarded.append(result.forward)
+                    mirrored.append(result.after)
+                    if result.newlyTerminated { terminations += 1 }
+                }
+                XCTAssertEqual(forwarded, full, "引擎必须收到全部入站字节（含 ZFIN 后的 OO）")
+                XCTAssertEqual(mirrored, zltOO + zltPrompt, "只镜像 ZFIN 帧尾之后的字节供终端回放")
+                XCTAssertEqual(terminations, 1)
+            }
+        }
+    }
+
+    func testInboundScannerIgnoresBareHexAndPlainText() {
+        for plain in [Data("**0800000000022d\r\n".utf8), Data("**ZFIN OO normal shell output\r\n".utf8), Data("ls **/*.swift\r\n".utf8)] {
+            var scanner = ZModemInboundTerminationScanner()
+            let one = scanner.consume(plain)
+            XCTAssertEqual(one.forward, plain)
+            XCTAssertFalse(one.newlyTerminated)
+            XCTAssertTrue(one.after.isEmpty)
+        }
+    }
+
+    func testOutboundReceiveGateForwardsSingleZFINReplyOnly() {
+        var gate = ZModemOutboundTailGate(direction: .receive)
+        let handshake = Data("**".utf8) + Data([0x18, 0x42]) + Data("01000000023be50".utf8) + Data([0x0D, 0x8A, 0x11])
+        XCTAssertEqual(gate.consume(handshake), handshake, "对端结束前必须原样放行握手/数据")
+        gate.markPeerDone()
+        let burst = zltZFIN + zltZFIN + zltZFIN + zltOO + Data(repeating: 0x18, count: 10)
+        var forwarded = Data()
+        for byte in burst { forwarded.append(gate.consume(Data([byte]))) }
+        XCTAssertEqual(forwarded, zltZFIN, "只放行第一个完整 ZFIN 应答")
+        XCTAssertTrue(gate.closed)
+        XCTAssertEqual(gate.consume(zltZFIN + zltOO), Data())
+        // 整块到达时也只输出第一个帧。
+        var combined = ZModemOutboundTailGate(direction: .receive)
+        combined.markPeerDone()
+        XCTAssertEqual(combined.consume(zltZFIN + zltZFIN + zltOO), zltZFIN)
+        // 无完整帧的异常残片全部丢弃，绝不漏进 tty。
+        var noisy = ZModemOutboundTailGate(direction: .receive)
+        noisy.markPeerDone()
+        XCTAssertEqual(noisy.consume(Data(repeating: 0x41, count: 80)), Data())
+        XCTAssertTrue(noisy.closed)
+    }
+
+    func testOutboundSendGateForwardsSingleOverAndOutOnly() {
+        var gate = ZModemOutboundTailGate(direction: .send)
+        let data = Data("binary file payload OO inside ZDATA".utf8)
+        XCTAssertEqual(gate.consume(data), data, "对端 ZFIN 前不改动数据/握手")
+        gate.markPeerDone()
+        let burst = zltZFIN + zltOO + zltOO + Data(repeating: 0x18, count: 10)
+        var forwarded = Data()
+        for byte in burst { forwarded.append(gate.consume(Data([byte]))) }
+        XCTAssertEqual(forwarded, zltOO, "只放行第一个 OO，丢弃重复 OO 与前置尾帧")
+        XCTAssertTrue(gate.closed)
+        XCTAssertEqual(gate.consume(zltOO), Data())
+        var combined = ZModemOutboundTailGate(direction: .send)
+        combined.markPeerDone()
+        XCTAssertEqual(combined.consume(zltOO + zltOO + zltZFIN), zltOO)
+        var noisy = ZModemOutboundTailGate(direction: .send)
+        noisy.markPeerDone()
+        XCTAssertEqual(noisy.consume(Data(repeating: 0x41, count: 80)), Data())
+        XCTAssertTrue(noisy.closed)
+    }
+}
+
+/// 真实本地 PTY + 生产 `MXTerminalView` + 真实 lrzsz 的自动接管回归：
+/// 校验写到 PTY 主端（shell stdin）的字节、shell 提示符恢复与真实 zsh 历史。
+final class ZModemLocalTerminalTests: XCTestCase {
+    private struct Setup {
+        let root: URL
+        let binDir: URL
+        let payload: URL
+        let receivedDir: URL
+        let wrapper: URL
+        let history: URL
+        var historyText: String { (try? String(contentsOf: history, encoding: .utf8)) ?? "" }
+    }
+
+    private func makeSetup(tag: String, payloadBytes: Int) throws -> Setup {
+        guard let bin = ProcessInfo.processInfo.environment["LRZSZ_TEST_BIN"], !bin.isEmpty,
+              FileManager.default.isExecutableFile(atPath: bin + "/sz"),
+              FileManager.default.isExecutableFile(atPath: bin + "/rz") else {
+            throw XCTSkip("设置 LRZSZ_TEST_BIN 后运行真实 lrzsz 自动接管测试")
+        }
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("MacXtermZModemTTY-\(tag)-" + UUID().uuidString)
+        for dir in ["home", "transfer", "received", "sent"] {
+            try fm.createDirectory(at: root.appendingPathComponent(dir), withIntermediateDirectories: true)
+        }
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.appendingPathComponent("home").path)
+        let payload = root.appendingPathComponent("transfer/payload.bin")
+        // 刻意包含非 UTF-8 字节，确保原始二进制通道被使用。
+        try Data((0..<payloadBytes).map { UInt8(truncatingIfNeeded: ($0 &* 31) &+ 7) }).write(to: payload)
+        let wrapper = root.appendingPathComponent("zsh-isolated")
+        let history = root.appendingPathComponent("home/.zsh_history")
+        try """
+        #!/bin/sh
+        export HOME='\(root.appendingPathComponent("home").path)'
+        export ZDOTDIR="$HOME"
+        export HISTFILE='\(history.path)'
+        export HISTSIZE=1000
+        export SAVEHIST=1000
+        exec /bin/zsh -i
+        """.write(to: wrapper, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrapper.path)
+        return Setup(root: root, binDir: URL(fileURLWithPath: bin), payload: payload,
+                     receivedDir: root.appendingPathComponent("received"), wrapper: wrapper, history: history)
+    }
+
+    @MainActor
+    private func waitUntil(_ timeout: TimeInterval = 12, _ condition: @MainActor () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return condition()
+    }
+
+    /// 提示符必须以用户可见的方式恢复（`TermScreen.fullText` 末尾是 `%`/`#`/`$`），不能等到用户按键才出现。
+    @MainActor
+    private func promptVisible(_ view: MXTerminalView) -> Bool {
+        let text = view.screen.fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.hasSuffix("%") || text.hasSuffix("#") || text.hasSuffix("$")
+    }
+
+    @MainActor
+    private func countOccurrences(of needle: Data, in haystack: Data) -> Int {
+        guard !needle.isEmpty, haystack.count >= needle.count else { return 0 }
+        var count = 0
+        var index = haystack.startIndex
+        while index <= haystack.index(haystack.endIndex, offsetBy: -needle.count) {
+            if haystack[index..<haystack.index(index, offsetBy: needle.count)] == needle {
+                count += 1
+                index = haystack.index(index, offsetBy: needle.count)
+            } else {
+                index = haystack.index(after: index)
+            }
+        }
+        return count
+    }
+
+    @MainActor
+    private func runCommand(_ command: String, view: MXTerminalView, pty: PtySession,
+                            typed: inout [String], markTyping: (Bool) -> Void) {
+        typed.append(command)
+        markTyping(true)
+        view.onInput?(Data((command + "\n").utf8))
+        markTyping(false)
+    }
+
+    @MainActor
+    func testRealLocalPtyReceiveKeepsShellPromptAndHistoryClean() async throws {
+        let setup = try makeSetup(tag: "recv", payloadBytes: 3 * 1024 * 1024)
+        defer { try? FileManager.default.removeItem(at: setup.root) }
+        let fm = FileManager.default
+        let pty = PtySession()
+        let view = MXTerminalView(paneID: UUID())
+        view.zModemConfiguration.receiveDirectory = { setup.receivedDir }
+        var engineEnvironment = ProcessInfo.processInfo.environment
+        engineEnvironment["MACXTERM_LRZSZ_BIN"] = setup.binDir.path
+        view.zModemConfiguration.makeEngine = { try ZModemTransfer($0, environment: engineEnvironment) }
+
+        var engineOutput = Data()
+        var engineOutputAfterCompletion = Data()
+        var completionSeen = false
+        var typing = false
+        view.onZModemStatus = { text in
+            if text.contains("正在") { completionSeen = false }
+            if text.contains("完成") && !text.contains("正在") { completionSeen = true }
+        }
+        view.onInput = { data in
+            if !typing {
+                if completionSeen { engineOutputAfterCompletion.append(data) } else { engineOutput.append(data) }
+            }
+            pty.write(data: data)
+        }
+        pty.onOutput = { data in
+            DispatchQueue.main.async { view.feed(data) }
+        }
+        XCTAssertTrue(pty.start(command: setup.wrapper.path))
+        defer { pty.terminate() }
+        let ready = await waitUntil(6) { view.screen.fullText.contains("MacXterm") || view.screen.fullText.contains("%") }
+        XCTAssertTrue(ready, "隔离 zsh 应启动并显示提示符")
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        var typed: [String] = []
+        let command = "cd \(setup.root.appendingPathComponent("transfer").path) && \(setup.binDir.path)/sz payload.bin"
+        runCommand(command, view: view, pty: pty, typed: &typed) { typing = $0 }
+        let target = setup.receivedDir.appendingPathComponent("payload.bin")
+        let received = await waitUntil(15) {
+            fm.fileExists(atPath: target.path)
+                && (try? Data(contentsOf: target)) == (try? Data(contentsOf: setup.payload))
+                && view.zModemStatusText?.contains("完成") == true
+                && !view.isZModemTransferActive
+        }
+        XCTAssertTrue(received, "真实接收应完成 status=\(view.zModemStatusText ?? "nil")")
+        let receivePrompt = await waitUntil(3) { self.promptVisible(view) }
+        XCTAssertTrue(receivePrompt, "传输完成后应自动恢复可见提示符: \(view.screen.fullText.debugDescription)")
+        XCTAssertFalse(view.screen.fullText.contains("no matches found"))
+        // 同一 shell 会话连续第二次接收：验证尾帧闸门/扫描器/提示符回放在新会话前已重置。
+        let secondSource = setup.root.appendingPathComponent("transfer/second.bin")
+        try Data((0..<180_000).map { UInt8(truncatingIfNeeded: ($0 &* 13) &+ 5) }).write(to: secondSource)
+        let secondCommand = "cd \(setup.root.appendingPathComponent("transfer").path) && \(setup.binDir.path)/sz second.bin"
+        runCommand(secondCommand, view: view, pty: pty, typed: &typed) { typing = $0 }
+        let secondTarget = setup.receivedDir.appendingPathComponent("second.bin")
+        let secondReceived = await waitUntil(15) {
+            fm.fileExists(atPath: secondTarget.path)
+                && (try? Data(contentsOf: secondTarget)) == (try? Data(contentsOf: secondSource))
+                && view.zModemStatusText?.contains("完成") == true
+                && !view.isZModemTransferActive
+        }
+        XCTAssertTrue(secondReceived, "第二次接收应完成 status=\(view.zModemStatusText ?? "nil")")
+        let secondPrompt = await waitUntil(3) { self.promptVisible(view) }
+        XCTAssertTrue(secondPrompt, "第二次接收后应恢复可见提示符: \(view.screen.fullText.debugDescription)")
+        // 与用户真实路径一致：键入命令、执行、输出标记，再退出让 zsh 落盘历史。
+        let outputCommand = "printf 'ZDM_REC_%s_OK\\n' AFTER"
+        runCommand(outputCommand, view: view, pty: pty, typed: &typed) { typing = $0 }
+        let receiveMarker = await waitUntil(4) { view.screen.fullText.contains("ZDM_REC_AFTER_OK") }
+        XCTAssertTrue(receiveMarker, "后续命令应正常执行")
+        XCTAssertFalse(view.screen.fullText.contains("no matches found"), "shell 不应收到控制字节前缀")
+        runCommand("exit", view: view, pty: pty, typed: &typed) { typing = $0 }
+        _ = await waitUntil(5) { !pty.isRunning }
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        XCTAssertTrue(fm.fileExists(atPath: setup.history.path), "zsh 应已写出历史文件")
+        XCTAssertEqual(setup.historyText, (typed + [""]).joined(separator: "\n"), "历史必须只包含真实输入命令")
+        XCTAssertFalse(setup.historyText.contains("**0800"), "历史不应包含协议尾包")
+        XCTAssertTrue(engineOutputAfterCompletion.isEmpty, "完成后的迟到引擎输出不得再写入 PTY")
+        XCTAssertEqual(countOccurrences(of: zltZFIN, in: engineOutput), 2, "每次接收只应向对端发送一个 ZFIN 应答")
+        XCTAssertEqual(try Data(contentsOf: target), try Data(contentsOf: setup.payload))
+    }
+
+    @MainActor
+    func testRealLocalPtyCollisionFailureRestoresPromptAndKeepsHistoryClean() async throws {
+        let setup = try makeSetup(tag: "collision", payloadBytes: 220_000)
+        defer { try? FileManager.default.removeItem(at: setup.root) }
+        let fm = FileManager.default
+        let existing = setup.receivedDir.appendingPathComponent("payload.bin")
+        let sentinel = Data("ORIGINAL-MUST-NOT-BE-OVERWRITTEN".utf8)
+        try sentinel.write(to: existing)
+        let pty = PtySession()
+        let view = MXTerminalView(paneID: UUID())
+        view.zModemConfiguration.receiveDirectory = { setup.receivedDir }
+        var engineEnvironment = ProcessInfo.processInfo.environment
+        engineEnvironment["MACXTERM_LRZSZ_BIN"] = setup.binDir.path
+        view.zModemConfiguration.makeEngine = { try ZModemTransfer($0, environment: engineEnvironment) }
+        var engineOutputAfterCompletion = Data()
+        var finished = false
+        var typing = false
+        view.onZModemStatus = { text in
+            if (text.contains("失败") || text.contains("取消")) && !text.contains("正在") { finished = true }
+        }
+        view.onInput = { data in
+            if !typing, finished { engineOutputAfterCompletion.append(data) }
+            pty.write(data: data)
+        }
+        pty.onOutput = { data in DispatchQueue.main.async { view.feed(data) } }
+        XCTAssertTrue(pty.start(command: setup.wrapper.path))
+        defer { pty.terminate() }
+        let ready = await waitUntil(6) { view.screen.fullText.contains("MacXterm") || view.screen.fullText.contains("%") }
+        XCTAssertTrue(ready, "隔离 zsh 应启动并显示提示符")
+        try await Task.sleep(nanoseconds: 200_000_000)
+        var typed: [String] = []
+        let command = "cd \(setup.root.appendingPathComponent("transfer").path) && \(setup.binDir.path)/sz payload.bin"
+        runCommand(command, view: view, pty: pty, typed: &typed) { typing = $0 }
+        let failed = await waitUntil(15) {
+            view.zModemStatusText?.contains("失败") == true && !view.isZModemTransferActive
+        }
+        XCTAssertTrue(failed, "同名目标应明确失败 status=\(view.zModemStatusText ?? "nil")")
+        let prompt = await waitUntil(3) { self.promptVisible(view) }
+        XCTAssertTrue(prompt, "失败后应恢复可见提示符: \(view.screen.fullText.debugDescription)")
+        let outputCommand = "printf 'ZDM_FAIL_%s_OK\\n' AFTER"
+        runCommand(outputCommand, view: view, pty: pty, typed: &typed) { typing = $0 }
+        let marker = await waitUntil(4) { view.screen.fullText.contains("ZDM_FAIL_AFTER_OK") }
+        XCTAssertTrue(marker, "失败后后续命令应正常执行: \(view.screen.fullText.debugDescription)")
+        XCTAssertFalse(view.screen.fullText.contains("no matches found"))
+        runCommand("exit", view: view, pty: pty, typed: &typed) { typing = $0 }
+        _ = await waitUntil(5) { !pty.isRunning }
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        XCTAssertEqual(setup.historyText, (typed + [""]).joined(separator: "\n"), "失败路径历史也必须只包含真实输入命令")
+        XCTAssertTrue(engineOutputAfterCompletion.isEmpty, "失败完成后的迟到引擎输出不得写入 PTY")
+        XCTAssertEqual(try Data(contentsOf: existing), sentinel, "同名文件不得被覆盖")
+    }
+
+    @MainActor
+    func testRealLocalPtySendKeepsShellPromptAndHistoryClean() async throws {
+        let setup = try makeSetup(tag: "send", payloadBytes: 600_000)
+        defer { try? FileManager.default.removeItem(at: setup.root) }
+        let fm = FileManager.default
+        let pty = PtySession()
+        let view = MXTerminalView(paneID: UUID())
+        view.zModemConfiguration.pendingSendFile = { setup.payload }
+        var engineEnvironment = ProcessInfo.processInfo.environment
+        engineEnvironment["MACXTERM_LRZSZ_BIN"] = setup.binDir.path
+        view.zModemConfiguration.makeEngine = { try ZModemTransfer($0, environment: engineEnvironment) }
+
+        var engineOutputAfterCompletion = Data()
+        var completionSeen = false
+        var typing = false
+        view.onZModemStatus = { text in
+            if text.contains("完成") && !text.contains("正在") { completionSeen = true }
+        }
+        view.onInput = { data in
+            if !typing, completionSeen { engineOutputAfterCompletion.append(data) }
+            pty.write(data: data)
+        }
+        pty.onOutput = { data in
+            DispatchQueue.main.async { view.feed(data) }
+        }
+        XCTAssertTrue(pty.start(command: setup.wrapper.path))
+        defer { pty.terminate() }
+        let ready = await waitUntil(6) { view.screen.fullText.contains("MacXterm") || view.screen.fullText.contains("%") }
+        XCTAssertTrue(ready, "隔离 zsh 应启动并显示提示符")
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        var typed: [String] = []
+        let sentDir = setup.root.appendingPathComponent("sent")
+        let command = "cd \(sentDir.path) && \(setup.binDir.path)/rz"
+        runCommand(command, view: view, pty: pty, typed: &typed) { typing = $0 }
+        let target = sentDir.appendingPathComponent("payload.bin")
+        let sent = await waitUntil(15) {
+            fm.fileExists(atPath: target.path)
+                && (try? Data(contentsOf: target)) == (try? Data(contentsOf: setup.payload))
+                && view.zModemStatusText?.contains("完成") == true
+                && !view.isZModemTransferActive
+        }
+        XCTAssertTrue(sent, "真实发送应完成 status=\(view.zModemStatusText ?? "nil")")
+        let sendPrompt = await waitUntil(3) { self.promptVisible(view) }
+        XCTAssertTrue(sendPrompt, "发送完成后应自动恢复可见提示符: \(view.screen.fullText.debugDescription)")
+        let outputCommand = "printf 'ZDM_SEND_%s_OK\\n' AFTER"
+        runCommand(outputCommand, view: view, pty: pty, typed: &typed) { typing = $0 }
+        let sendMarker = await waitUntil(4) { view.screen.fullText.contains("ZDM_SEND_AFTER_OK") }
+        XCTAssertTrue(sendMarker, "后续命令应正常执行")
+        XCTAssertFalse(view.screen.fullText.contains("no matches found"), "shell 不应收到尾帧前缀")
+        runCommand("exit", view: view, pty: pty, typed: &typed) { typing = $0 }
+        _ = await waitUntil(5) { !pty.isRunning }
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        XCTAssertTrue(fm.fileExists(atPath: setup.history.path), "zsh 应已写出历史文件")
+        XCTAssertEqual(setup.historyText, (typed + [""]).joined(separator: "\n"), "历史必须只包含真实输入命令")
+        XCTAssertFalse(setup.historyText.contains("**0800"), "历史不应包含协议尾包")
+        XCTAssertTrue(engineOutputAfterCompletion.isEmpty, "完成后的迟到引擎输出不得再写入 PTY")
+        XCTAssertEqual(try Data(contentsOf: target), try Data(contentsOf: setup.payload))
+    }
+}
