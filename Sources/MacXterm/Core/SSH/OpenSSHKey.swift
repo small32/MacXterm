@@ -3,7 +3,7 @@ import Crypto
 import NIOSSH
 
 /// OpenSSH 私钥文件解析器：支持 Ed25519、ECDSA P-256/P-384/P-521 与 RSA，
-/// 以及口令保护的 bcrypt + aes256-ctr 私钥（纯 Swift 解密，见 `OpenSSHBcrypt`）。
+/// 以及口令保护的 bcrypt + AES 私钥（aes128/192/256-ctr 与 aes128/192/256-cbc，纯 Swift 解密，见 `OpenSSHBcrypt`）。
 /// RSA 返回自定义签名器（由 vendored NIOSSH 的自定义签名入口接入认证）。
 /// 不打印、不落盘密钥内容；只用于把 `~/.ssh/id_*` 这类文件转成认证凭据。
 public enum OpenSSHKey {
@@ -122,9 +122,9 @@ public enum OpenSSHKey {
         guard kdfName == "bcrypt" else {
             throw SSHError.keyLoadFailed("不支持的私钥密钥派生方式: \(kdfName)")
         }
-        guard cipherName == "aes256-ctr" else {
-            // 其他 bcrypt 加密算法（aes*-cbc/gcm、chacha20-poly1305 等）仍未实现，保留系统 ssh 回退。
-            throw SSHError.keyLoadFailed("暂不支持解密该 bcrypt 加密私钥的加密算法: \(cipherName)（当前仅支持 aes256-ctr）")
+        guard let cipher = OpenSSHBcrypt.Cipher(name: cipherName) else {
+            // chacha20-poly1305@openssh.com、aes*-gcm@openssh.com、3des-cbc 等仍未实现，保留系统 ssh 回退。
+            throw SSHError.keyLoadFailed("暂不支持解密该 bcrypt 加密私钥的加密算法: \(cipherName)（当前支持 \(OpenSSHBcrypt.Cipher.supportedNames)）")
         }
         guard let passphrase, !passphrase.isEmpty else {
             throw SSHError.keyLoadFailed("私钥已加密（\(cipherName)），需要提供口令")
@@ -137,8 +137,9 @@ public enum OpenSSHKey {
         guard rounds <= maxBcryptRounds else {
             throw SSHError.keyLoadFailed("bcrypt 私钥 rounds 过大（\(rounds)）")
         }
+        // cipher 名决定 KDF 输出长度（key + 16 字节 iv）与 AES 模式；口令只用于内存中的 bcrypt 派生。
         let decrypted = try OpenSSHBcrypt.decryptPrivateKeyBlock(
-            ciphertext: privateBlock, passphrase: passphrase, salt: salt, rounds: Int(rounds))
+            ciphertext: privateBlock, passphrase: passphrase, salt: salt, rounds: Int(rounds), cipher: cipher)
         return try parsePrivateBlock(decrypted, wasEncrypted: true)
     }
 

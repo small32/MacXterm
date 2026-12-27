@@ -35,9 +35,14 @@ final class PureSwiftSSHSshdIntegrationTests: XCTestCase {
         let hostFingerprint: String
         let rsaKey: String
         let ed25519Key: String
+        let ecdsa384Key: String
+        let ecdsa521Key: String
+        let rsa4096Key: String
         let encryptedEd25519Key: String
         let encryptedECDSAKey: String
         let encryptedRSAKey: String
+        let encryptedEd25519CTR128Key: String
+        let encryptedRSACBC256Key: String
         let passphrase = "macxterm-pureswift-passphrase"
 
         init() throws {
@@ -45,9 +50,10 @@ final class PureSwiftSSHSshdIntegrationTests: XCTestCase {
             let localRoot = fm.temporaryDirectory.appendingPathComponent("MacXtermPureSwiftSSH-" + UUID().uuidString)
             try fm.createDirectory(at: localRoot, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             func path(_ name: String) -> String { localRoot.appendingPathComponent(name).path }
-            func generate(_ name: String, type: String, bits: Int? = nil, passphrase: String = "") throws {
+            func generate(_ name: String, type: String, bits: Int? = nil, passphrase: String = "", cipher: String? = nil) throws {
                 var args = ["-q", "-t", type]
                 if let bits { args += ["-b", String(bits)] }
+                if let cipher { args += ["-Z", cipher] }
                 args += ["-N", passphrase, "-f", path(name), "-C", "sshd@macxterm"]
                 let generator = Process()
                 generator.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
@@ -66,11 +72,17 @@ final class PureSwiftSSHSshdIntegrationTests: XCTestCase {
             try generate("host", type: "ed25519")
             try generate("id_ed25519", type: "ed25519")
             try generate("id_rsa", type: "rsa", bits: 2048)
+            try generate("id_ecdsa384", type: "ecdsa", bits: 384)
+            try generate("id_ecdsa521", type: "ecdsa", bits: 521)
+            try generate("id_rsa4096", type: "rsa", bits: 4096)
             try generate("id_ed25519_enc", type: "ed25519", passphrase: passphraseValue)
             try generate("id_ecdsa_enc", type: "ecdsa", bits: 256, passphrase: passphraseValue)
             try generate("id_rsa_enc", type: "rsa", bits: 2048, passphrase: passphraseValue)
+            try generate("id_ed25519_ctr128", type: "ed25519", passphrase: passphraseValue, cipher: "aes128-ctr")
+            try generate("id_rsa_cbc256", type: "rsa", bits: 2048, passphrase: passphraseValue, cipher: "aes256-cbc")
             var authorized = ""
-            for name in ["id_ed25519", "id_rsa", "id_ed25519_enc", "id_ecdsa_enc", "id_rsa_enc"] {
+            for name in ["id_ed25519", "id_rsa", "id_ecdsa384", "id_ecdsa521", "id_rsa4096",
+                         "id_ed25519_enc", "id_ecdsa_enc", "id_rsa_enc", "id_ed25519_ctr128", "id_rsa_cbc256"] {
                 authorized += try String(contentsOfFile: path(name + ".pub"), encoding: .utf8)
             }
             try authorized.write(toFile: path("authorized_keys"), atomically: true, encoding: .utf8)
@@ -128,9 +140,14 @@ final class PureSwiftSSHSshdIntegrationTests: XCTestCase {
             hostFingerprint = HostKeyFingerprint.fingerprint(blob: blob)
             rsaKey = path("id_rsa")
             ed25519Key = path("id_ed25519")
+            ecdsa384Key = path("id_ecdsa384")
+            ecdsa521Key = path("id_ecdsa521")
+            rsa4096Key = path("id_rsa4096")
             encryptedEd25519Key = path("id_ed25519_enc")
             encryptedECDSAKey = path("id_ecdsa_enc")
             encryptedRSAKey = path("id_rsa_enc")
+            encryptedEd25519CTR128Key = path("id_ed25519_ctr128")
+            encryptedRSACBC256Key = path("id_rsa_cbc256")
         }
 
         func stop() {
@@ -172,6 +189,53 @@ final class PureSwiftSSHSshdIntegrationTests: XCTestCase {
         return try Fixture()
     }
 
+    /// 启动独立临时 ssh-agent（只监听 /tmp 私有 socket），加载给定临时私钥；返回停止闭包供 defer 调用。
+    private func startIsolatedAgent(fixture: Fixture, keys: [String]) throws
+        -> (socket: String, stop: () -> Void) {
+        let fm = FileManager.default
+        let socket = "/tmp/mx-pure-agent-" + String(UUID().uuidString.prefix(8)) + ".sock"
+        let agent = Process()
+        agent.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-agent")
+        agent.arguments = ["-D", "-a", socket]
+        agent.standardOutput = FileHandle.nullDevice
+        agent.standardError = FileHandle.nullDevice
+        try agent.run()
+        func stop() {
+            if agent.isRunning { agent.terminate() }
+            let stopDeadline = Date().addingTimeInterval(2)
+            while kill(agent.processIdentifier, 0) == 0 && Date() < stopDeadline { usleep(20_000) }
+            if kill(agent.processIdentifier, 0) == 0 { kill(agent.processIdentifier, SIGKILL) }
+            try? fm.removeItem(atPath: socket)
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while !fm.fileExists(atPath: socket) && Date() < deadline { usleep(20_000) }
+        guard fm.fileExists(atPath: socket) else {
+            stop()
+            throw Failure.timeout
+        }
+        for key in keys {
+            let add = Process()
+            add.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-add")
+            add.arguments = [key]
+            var environment = ProcessInfo.processInfo.environment
+            environment["SSH_AUTH_SOCK"] = socket
+            environment["HOME"] = fixture.root.path
+            add.environment = environment
+            add.standardInput = FileHandle.nullDevice
+            let output = Pipe()
+            add.standardOutput = output
+            add.standardError = output
+            try add.run()
+            add.waitUntilExit()
+            let message = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            guard add.terminationStatus == 0 else {
+                stop()
+                throw Failure.keygen("ssh-add \(key): \(message)")
+            }
+        }
+        return (socket, stop)
+    }
+
     /// 连接、完成公钥认证，再启动交互 shell 执行 `echo <marker>; exit 7` 并核对退出码与输出。
     private func verifyShell(fixture: Fixture, authMethod: SSHAuthMethod, marker: String, label: String,
                              file: StaticString = #filePath, line: UInt = #line) async {
@@ -207,9 +271,14 @@ final class PureSwiftSSHSshdIntegrationTests: XCTestCase {
         let cases: [(key: String, passphrase: String?, marker: String, label: String)] = [
             (fixture.rsaKey, nil, "MX_PURE_RSA_OK", "明文 RSA 自定义签名器"),
             (fixture.ed25519Key, nil, "MX_PURE_ED25519_OK", "明文 Ed25519 回归"),
-            (fixture.encryptedEd25519Key, fixture.passphrase, "MX_PURE_ENC_ED25519_OK", "bcrypt Ed25519"),
-            (fixture.encryptedECDSAKey, fixture.passphrase, "MX_PURE_ENC_ECDSA_OK", "bcrypt ECDSA"),
-            (fixture.encryptedRSAKey, fixture.passphrase, "MX_PURE_ENC_RSA_OK", "bcrypt RSA"),
+            (fixture.ecdsa384Key, nil, "MX_PURE_ECDSA384_OK", "明文 ECDSA P-384"),
+            (fixture.ecdsa521Key, nil, "MX_PURE_ECDSA521_OK", "明文 ECDSA P-521"),
+            (fixture.rsa4096Key, nil, "MX_PURE_RSA4096_OK", "明文 RSA 4096"),
+            (fixture.encryptedEd25519Key, fixture.passphrase, "MX_PURE_ENC_ED25519_OK", "bcrypt Ed25519（aes256-ctr）"),
+            (fixture.encryptedECDSAKey, fixture.passphrase, "MX_PURE_ENC_ECDSA_OK", "bcrypt ECDSA（aes256-ctr）"),
+            (fixture.encryptedRSAKey, fixture.passphrase, "MX_PURE_ENC_RSA_OK", "bcrypt RSA（aes256-ctr）"),
+            (fixture.encryptedEd25519CTR128Key, fixture.passphrase, "MX_PURE_ENC_ED25519_CTR128_OK", "bcrypt Ed25519（aes128-ctr）"),
+            (fixture.encryptedRSACBC256Key, fixture.passphrase, "MX_PURE_ENC_RSA_CBC256_OK", "bcrypt RSA（aes256-cbc）"),
         ]
         for item in cases {
             let method = SSHAuthMethod.privateKey(path: item.key, passphrase: item.passphrase)
@@ -274,6 +343,219 @@ final class PureSwiftSSHSshdIntegrationTests: XCTestCase {
             setenv("SSH_AUTH_SOCK", socket, 1)
             await verifyShell(fixture: fixture, authMethod: .sshAgent, marker: item.marker, label: item.label)
         }
+    }
+
+    /// 真实隔离 sshd + 隔离 ssh-agent 前面加慢代理（SIGN_REQUEST 延迟 1.2 秒）：
+    /// 认证最终成功，且签名等待期间同一连接的 NIO event loop 仍按时调度定时器。
+    func testPureSwiftSSHAgentSlowSignerKeepsEventLoopResponsiveEndToEnd() throws {
+        let fixture = try enabled()
+        defer { fixture.stop() }
+        let agent = try startIsolatedAgent(fixture: fixture, keys: [fixture.ed25519Key])
+        defer { agent.stop() }
+        let proxySocket = "/tmp/mx-slow-agent-" + String(UUID().uuidString.prefix(8)) + ".sock"
+        let proxy = try FakeAgentSocketServer(socketPath: proxySocket,
+                                              behavior: .upstream(path: agent.socket, signDelay: 1.2))
+        defer { proxy.stop() }
+        let original = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"]
+        setenv("SSH_AUTH_SOCK", proxySocket, 1)
+        defer {
+            if let original { setenv("SSH_AUTH_SOCK", original, 1) } else { unsetenv("SSH_AUTH_SOCK") }
+        }
+
+        let config = SSHConfig(host: "127.0.0.1", port: fixture.port, user: NSUserName(),
+                               authMethod: .sshAgent, timeout: 10)
+        let connection = try SSHConnection(config: config)
+        defer { connection.close() }
+        let serverFingerprint = fixture.hostFingerprint
+        let connectionBox = TestValueBox<SSHConnection?>(connection)
+        let resultBox = TestValueBox<Result<Void, Error>?>(nil)
+        let connected = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            let target = connectionBox.value
+            let result: Result<Void, Error>
+            do {
+                try target?.connect(hostKeyPolicy: .pinned(fingerprints: [serverFingerprint]))
+                result = target?.isHandshakeComplete == true ? .success(()) : .failure(SSHError.notConnected)
+            } catch {
+                result = .failure(error)
+            }
+            resultBox.update { $0 = result }
+            connected.signal()
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while connection.authEventLoopForTesting == nil && Date() < deadline { usleep(5_000) }
+        guard let loop = connection.authEventLoopForTesting else {
+            XCTFail("连接未建立 event loop")
+            _ = connected.wait(timeout: .now() + 2)
+            return
+        }
+        let start = Date()
+        let timerBox = TestValueBox<Date?>(nil)
+        let timerSemaphore = DispatchSemaphore(value: 0)
+        _ = loop.scheduleTask(in: .milliseconds(150)) {
+            timerBox.update { $0 = Date() }
+            timerSemaphore.signal()
+        }
+        XCTAssertTrue(timerSemaphore.wait(timeout: .now() + 1.5) == .success,
+                      "慢 agent 等待签名期间，同一连接的 event loop 应按时触发定时器")
+        let timerElapsed = timerBox.value?.timeIntervalSince(start) ?? .infinity
+        XCTAssertLessThan(timerElapsed, 0.8, "event loop 不得被慢 agent 签名阻塞（实测定时器 \(timerElapsed)s）")
+        XCTAssertTrue(connected.wait(timeout: .now()) == .timedOut, "定时器触发时慢 agent 尚未应答，认证应仍在等待")
+        XCTAssertTrue(connected.wait(timeout: .now() + 8) == .success, "慢 agent 最终应答后认证应完成")
+        let elapsed = Date().timeIntervalSince(start)
+        switch resultBox.value {
+        case .success:
+            XCTAssertTrue(connection.isHandshakeComplete && connection.isActive, "慢 agent 认证完成后连接应处于活跃状态")
+        case .failure(let error):
+            XCTFail("慢 agent 最终应认证成功，实际: \(error)")
+        case .none:
+            XCTFail("未收到连接结果")
+        }
+        XCTAssertTrue(elapsed >= 1.0, "认证应实际等待慢 agent 的 1.2 秒签名延迟（实测 \(elapsed)s）")
+        XCTAssertTrue(timerElapsed + 0.3 < elapsed, "event loop 定时器应先于认证完成：timer=\(timerElapsed)s total=\(elapsed)s")
+        XCTAssertEqual(proxy.signRequestCount, 1, "应只向 agent 发出一次签名请求")
+        XCTAssertNil(SystemSSHSupport.systemSSHAuthentication(for: .sshAgent), "ssh-agent 应保持纯 Swift 路径")
+        connection.close()
+    }
+
+    /// 真实隔离 sshd + 永不回应的假 agent：event loop 仍可调度，认证在 SSHConfig.timeout 后失败并回收，不挂起。
+    func testPureSwiftSSHAgentUnresponsiveSignerTimesOutWithoutHanging() throws {
+        let fixture = try enabled()
+        defer { fixture.stop() }
+        let agent = try startIsolatedAgent(fixture: fixture, keys: [fixture.ed25519Key])
+        defer { agent.stop() }
+        let proxySocket = "/tmp/mx-hung-agent-" + String(UUID().uuidString.prefix(8)) + ".sock"
+        let proxy = try FakeAgentSocketServer(socketPath: proxySocket,
+                                              behavior: .upstream(path: agent.socket, signDelay: nil))
+        defer { proxy.stop() }
+        let original = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"]
+        setenv("SSH_AUTH_SOCK", proxySocket, 1)
+        defer {
+            if let original { setenv("SSH_AUTH_SOCK", original, 1) } else { unsetenv("SSH_AUTH_SOCK") }
+        }
+
+        let config = SSHConfig(host: "127.0.0.1", port: fixture.port, user: NSUserName(),
+                               authMethod: .sshAgent, timeout: 2)
+        let connection = try SSHConnection(config: config)
+        defer { connection.close() }
+        let serverFingerprint = fixture.hostFingerprint
+        let connectionBox = TestValueBox<SSHConnection?>(connection)
+        let resultBox = TestValueBox<Result<Void, Error>?>(nil)
+        let connected = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            let target = connectionBox.value
+            let result: Result<Void, Error>
+            do {
+                try target?.connect(hostKeyPolicy: .pinned(fingerprints: [serverFingerprint]))
+                result = target?.isHandshakeComplete == true ? .success(()) : .failure(SSHError.notConnected)
+            } catch {
+                result = .failure(error)
+            }
+            resultBox.update { $0 = result }
+            connected.signal()
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while connection.authEventLoopForTesting == nil && Date() < deadline { usleep(5_000) }
+        guard let loop = connection.authEventLoopForTesting else {
+            XCTFail("连接未建立 event loop")
+            _ = connected.wait(timeout: .now() + 2)
+            return
+        }
+        let start = Date()
+        let timerBox = TestValueBox<Date?>(nil)
+        let timerSemaphore = DispatchSemaphore(value: 0)
+        _ = loop.scheduleTask(in: .milliseconds(150)) {
+            timerBox.update { $0 = Date() }
+            timerSemaphore.signal()
+        }
+        XCTAssertTrue(timerSemaphore.wait(timeout: .now() + 1.2) == .success,
+                      "挂起 agent 等待期间 event loop 仍应触发定时器")
+        let timerElapsed = timerBox.value?.timeIntervalSince(start) ?? .infinity
+        XCTAssertLessThan(timerElapsed, 0.8, "不响应 agent 不得阻塞 event loop（实测定时器 \(timerElapsed)s）")
+        XCTAssertTrue(connected.wait(timeout: .now()) == .timedOut, "定时器触发时应仍在等待 agent")
+        XCTAssertTrue(connected.wait(timeout: .now() + 5) == .success, "认证超时后 connect 应返回，不得挂起")
+        let elapsed = Date().timeIntervalSince(start)
+        switch resultBox.value {
+        case .failure(let error as SSHError):
+            XCTAssertEqual(error, .timeout, "无响应 agent 应让认证以 SSHError.timeout 结束")
+        case .failure(let error):
+            XCTFail("超时认证应以 SSHError.timeout 失败，实际: \(error)")
+        case .success:
+            XCTFail("无响应 agent 不应认证成功")
+        case .none:
+            XCTFail("未收到连接结果")
+        }
+        XCTAssertTrue(elapsed >= 1.5 && elapsed < 5.5, "应在配置的 2 秒左右超时并回收（实测 \(elapsed)s）")
+        XCTAssertFalse(connection.isActive, "超时后连接应关闭")
+        XCTAssertEqual(proxy.signRequestCount, 1, "超时前应已发出一次签名请求")
+        let postSemaphore = DispatchSemaphore(value: 0)
+        _ = loop.scheduleTask(in: .milliseconds(50)) { postSemaphore.signal() }
+        XCTAssertTrue(postSemaphore.wait(timeout: .now() + 1) == .success, "超时回收后 event loop 仍可调度")
+        connection.close()
+    }
+
+    /// 连接在 agent 签名挂起期间被 close()：立即取消待完成 promise，认证线程迅速失败返回，无需等待 socket 超时。
+    func testPureSwiftSSHAgentConnectionCloseCancelsInFlightSignature() throws {
+        let fixture = try enabled()
+        defer { fixture.stop() }
+        let agent = try startIsolatedAgent(fixture: fixture, keys: [fixture.ed25519Key])
+        defer { agent.stop() }
+        let proxySocket = "/tmp/mx-cancel-agent-" + String(UUID().uuidString.prefix(8)) + ".sock"
+        let proxy = try FakeAgentSocketServer(socketPath: proxySocket,
+                                              behavior: .upstream(path: agent.socket, signDelay: nil))
+        defer { proxy.stop() }
+        let original = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"]
+        setenv("SSH_AUTH_SOCK", proxySocket, 1)
+        defer {
+            if let original { setenv("SSH_AUTH_SOCK", original, 1) } else { unsetenv("SSH_AUTH_SOCK") }
+        }
+
+        let config = SSHConfig(host: "127.0.0.1", port: fixture.port, user: NSUserName(),
+                               authMethod: .sshAgent, timeout: 10)
+        let connection = try SSHConnection(config: config)
+        defer { connection.close() }
+        let serverFingerprint = fixture.hostFingerprint
+        let connectionBox = TestValueBox<SSHConnection?>(connection)
+        let resultBox = TestValueBox<Result<Void, Error>?>(nil)
+        let connected = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            let target = connectionBox.value
+            let result: Result<Void, Error>
+            do {
+                try target?.connect(hostKeyPolicy: .pinned(fingerprints: [serverFingerprint]))
+                result = target?.isHandshakeComplete == true ? .success(()) : .failure(SSHError.notConnected)
+            } catch {
+                result = .failure(error)
+            }
+            resultBox.update { $0 = result }
+            connected.signal()
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while proxy.signRequestCount == 0 && Date() < deadline { usleep(10_000) }
+        XCTAssertEqual(proxy.signRequestCount, 1, "认证应已阻塞在等待 agent 签名")
+        XCTAssertTrue(connected.wait(timeout: .now()) == .timedOut)
+
+        let closeStart = Date()
+        connection.close()
+        XCTAssertTrue(connected.wait(timeout: .now() + 2) == .success, "close() 应让等待 agent 的认证立即返回")
+        let closeElapsed = Date().timeIntervalSince(closeStart)
+        XCTAssertLessThan(closeElapsed, 1.5, "连接关闭应取消签名而非等待 10 秒握手超时（实测 \(closeElapsed)s）")
+        switch resultBox.value {
+        case .failure(let error as SSHError):
+            guard case .authenticationFailed(let message) = error else {
+                XCTFail("关闭取消应报 authenticationFailed，实际: \(error)")
+                return
+            }
+            XCTAssertTrue(message.contains("取消") || message.contains("关闭"),
+                          "取消文案应明确，实际: \(message)")
+        case .failure(let error):
+            XCTFail("关闭取消应报 SSHError.authenticationFailed，实际: \(error)")
+        case .success:
+            XCTFail("签名被取消后认证不应成功")
+        case .none:
+            XCTFail("未收到连接结果")
+        }
+        XCTAssertFalse(connection.isActive, "关闭后连接应不活跃")
     }
 
     /// SftpClient 未改动：验证其 makeAuthMethod 经 OpenSSHKey.parse 与 SystemSSHSupport 判定后，

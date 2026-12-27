@@ -84,7 +84,21 @@ final class SystemSSHTests: XCTestCase {
         let ecdsa = try generateKey(name: "id_ecdsa", type: "ecdsa")
         let encryptedEd25519 = try generateKey(name: "id_ed25519_enc", type: "ed25519", passphrase: "ed-passphrase")
         let encryptedRSA = try generateKey(name: "id_rsa_enc", type: "rsa", passphrase: "rsa-passphrase", bits: 2048)
-        let encryptedCBC = try generateKey(name: "id_ed25519_cbc", type: "ed25519", passphrase: "cbc-passphrase", cipher: "aes256-cbc")
+        // 本机 ssh-keygen -Z 可生成、纯 Swift 尚未实现的 AEAD cipher：仍需系统 ssh 回退 + askpass。
+        let unsupportedCiphers = ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com"]
+        var unsupportedKeys: [(cipher: String, url: URL)] = []
+        for cipher in unsupportedCiphers {
+            let url = try generateKey(name: "id_ecdsa_unsupported_\(cipher)", type: "ecdsa", passphrase: "unsupported-passphrase", cipher: cipher)
+            unsupportedKeys.append((cipher, url))
+        }
+        // 纯 Swift 新支持的 cipher（aes256-ctr 由默认加密的 encryptedEd25519/encryptedRSA 覆盖）。
+        let newCiphers = ["aes128-ctr", "aes192-ctr", "aes128-cbc", "aes192-cbc", "aes256-cbc"]
+        var supportedKeys: [(cipher: String, url: URL)] = []
+        for cipher in newCiphers {
+            let url = try generateKey(name: "id_ed25519_\(cipher)", type: "ed25519", passphrase: "new-cipher-passphrase", cipher: cipher)
+            supportedKeys.append((cipher, url))
+        }
+        let encryptedCBC = unsupportedKeys[0].url
 
         XCTAssertFalse(SystemSSHSupport.requiresSystemSSH(.privateKey(path: rsa.path, passphrase: nil)), "明文 RSA 走纯 Swift 自定义签名器")
         XCTAssertFalse(SystemSSHSupport.requiresSystemSSH(.privateKey(path: rsa.path, passphrase: "ignored")), "明文 RSA 忽略多余口令仍走纯 Swift")
@@ -95,8 +109,51 @@ final class SystemSSHTests: XCTestCase {
         XCTAssertFalse(SystemSSHSupport.requiresSystemSSH(.privateKey(path: encryptedEd25519.path, passphrase: "wrong-passphrase")), "口令错误不回退系统 ssh，直接报错")
         XCTAssertFalse(SystemSSHSupport.requiresSystemSSH(.privateKey(path: encryptedEd25519.path, passphrase: nil)), "加密私钥无口令时不切换路径")
         XCTAssertFalse(SystemSSHSupport.requiresSystemSSH(.privateKey(path: encryptedEd25519.path, passphrase: "")), "空口令不切换路径")
-        XCTAssertTrue(SystemSSHSupport.requiresSystemSSH(.privateKey(path: encryptedCBC.path, passphrase: "cbc-passphrase")), "非 aes256-ctr 的 bcrypt 私钥仍回退系统 ssh")
-        XCTAssertFalse(SystemSSHSupport.requiresSystemSSH(.privateKey(path: encryptedCBC.path, passphrase: nil)), "不支持的加密算法无口令时不切换路径")
+
+        for item in supportedKeys {
+            let correct = SSHAuthMethod.privateKey(path: item.url.path, passphrase: "new-cipher-passphrase")
+            XCTAssertFalse(SystemSSHSupport.requiresSystemSSH(correct), "\(item.cipher) 已由纯 Swift 解密，不应回退系统 ssh")
+            XCTAssertNil(SystemSSHSupport.systemSSHAuthentication(for: correct), "\(item.cipher) 正确口令走纯 Swift")
+            XCTAssertEqual(try OpenSSHKey.parse(path: item.url.path, passphrase: "new-cipher-passphrase").algorithm, .ed25519)
+            for wrong in ["wrong-passphrase", "", nil] as [String?] {
+                let method = SSHAuthMethod.privateKey(path: item.url.path, passphrase: wrong)
+                XCTAssertFalse(SystemSSHSupport.requiresSystemSSH(method), "\(item.cipher) 错误/缺失口令不得回退系统 ssh")
+                XCTAssertNil(SystemSSHSupport.systemSSHAuthentication(for: method), "\(item.cipher) 错误/缺失口令交由纯 Swift 直接报错")
+                XCTAssertThrowsError(try OpenSSHKey.parse(path: item.url.path, passphrase: wrong)) { error in
+                    guard case SSHError.keyLoadFailed(let message) = error else {
+                        XCTFail("\(item.cipher) 应抛 keyLoadFailed，实际: \(error)")
+                        return
+                    }
+                    if let wrong, !wrong.isEmpty {
+                        XCTAssertTrue(message.contains("口令") && (message.contains("错误") || message.contains("不正确")),
+                                      "\(item.cipher) 错误口令应明确报错，实际: \(message)")
+                    } else {
+                        XCTAssertTrue(message.contains("需要提供口令"), "\(item.cipher) 缺失口令应明确提示，实际: \(message)")
+                    }
+                    XCTAssertFalse(message.contains("暂不支持") || message.contains("未实现"), "\(item.cipher) 不应被误判为未实现: \(message)")
+                }
+            }
+        }
+
+        for item in unsupportedKeys {
+            let method = SSHAuthMethod.privateKey(path: item.url.path, passphrase: "unsupported-passphrase")
+            XCTAssertTrue(SystemSSHSupport.requiresSystemSSH(method), "\(item.cipher) 尚未由纯 Swift 实现，带口令时回退系统 ssh")
+            XCTAssertEqual(SystemSSHSupport.systemSSHAuthentication(for: method),
+                           .encryptedPrivateKey(path: item.url.path, passphrase: "unsupported-passphrase"))
+            XCTAssertFalse(SystemSSHSupport.requiresSystemSSH(.privateKey(path: item.url.path, passphrase: nil)),
+                           "\(item.cipher) 无口令时不切换路径")
+            XCTAssertFalse(SystemSSHSupport.requiresSystemSSH(.privateKey(path: item.url.path, passphrase: "")),
+                           "\(item.cipher) 空口令时不切换路径")
+            XCTAssertNil(SystemSSHSupport.systemSSHAuthentication(for: .privateKey(path: item.url.path, passphrase: nil)))
+            XCTAssertThrowsError(try OpenSSHKey.parse(path: item.url.path, passphrase: "unsupported-passphrase")) { error in
+                guard case SSHError.keyLoadFailed(let message) = error else {
+                    XCTFail("\(item.cipher) 应抛 keyLoadFailed，实际: \(error)")
+                    return
+                }
+                XCTAssertTrue(message.contains("暂不支持") && message.contains("bcrypt") && message.contains(item.cipher),
+                              "\(item.cipher) 纯 Swift 应明确报告暂不支持，实际: \(message)")
+            }
+        }
 
         let missing = tempDirectory.appendingPathComponent("does-not-exist").path
         XCTAssertFalse(SystemSSHSupport.requiresSystemSSH(.privateKey(path: missing, passphrase: nil)), "其他解析错误交回 NIOSSH 路径原样抛出")
@@ -113,12 +170,12 @@ final class SystemSSHTests: XCTestCase {
         XCTAssertNil(SystemSSHSupport.systemSSHAuthentication(for: .privateKey(path: encryptedEd25519.path, passphrase: "ed-passphrase")))
         XCTAssertNil(SystemSSHSupport.systemSSHAuthentication(for: .privateKey(path: encryptedRSA.path, passphrase: "rsa-passphrase")))
         XCTAssertNil(SystemSSHSupport.systemSSHAuthentication(for: .privateKey(path: encryptedEd25519.path, passphrase: "wrong-passphrase")))
-        XCTAssertEqual(SystemSSHSupport.systemSSHAuthentication(for: .privateKey(path: encryptedCBC.path, passphrase: "cbc-passphrase")),
-                       .encryptedPrivateKey(path: encryptedCBC.path, passphrase: "cbc-passphrase"))
-        let plan = SystemSSHSupport.systemSSHAuthentication(for: .privateKey(path: encryptedCBC.path, passphrase: "cbc-passphrase"))
+        XCTAssertEqual(SystemSSHSupport.systemSSHAuthentication(for: .privateKey(path: encryptedCBC.path, passphrase: "unsupported-passphrase")),
+                       .encryptedPrivateKey(path: encryptedCBC.path, passphrase: "unsupported-passphrase"))
+        let plan = SystemSSHSupport.systemSSHAuthentication(for: .privateKey(path: encryptedCBC.path, passphrase: "unsupported-passphrase"))
         XCTAssertEqual(plan?.keyPath, encryptedCBC.path)
         XCTAssertEqual(plan?.needsAskpass, true)
-        XCTAssertEqual(plan?.passphrase, "cbc-passphrase")
+        XCTAssertEqual(plan?.passphrase, "unsupported-passphrase")
         XCTAssertEqual(SystemSSHAuthPlan.rsaPrivateKey(path: rsa.path).needsAskpass, false)
         XCTAssertEqual(SystemSSHAuthPlan.agent.needsAskpass, false)
 

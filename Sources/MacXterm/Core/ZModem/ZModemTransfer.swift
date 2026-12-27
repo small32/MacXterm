@@ -27,8 +27,12 @@ final class ZModemTransfer {
     private let output = Pipe()
     private let staging: URL
     private let destination: URL?
+    private let stateLock = NSLock()
+    private var cancellationRequested = false
 
-    init(_ direction: Direction, tools: [URL] = ["/opt/homebrew/bin", "/usr/local/bin"].map { URL(fileURLWithPath: $0) }) throws {
+    init(_ direction: Direction,
+         tools: [URL]? = nil,
+         environment: [String: String] = ProcessInfo.processInfo.environment) throws {
         let fm = FileManager.default
         let name: String
         var args = ["--zmodem", "--binary", "--quiet", "--restricted", "--protect"]
@@ -47,8 +51,7 @@ final class ZModemTransfer {
             name = "rz"
             args += ["--keep-uppercase"]
         }
-        guard let tool = tools.map({ $0.appendingPathComponent(name).resolvingSymlinksInPath() })
-            .first(where: { fm.isExecutableFile(atPath: $0.path) }) else {
+        guard let tool = Self.locateTool(name: name, explicitDirectories: tools, environment: environment) else {
             throw ZModemError.missingDependency("lrzsz (brew install lrzsz)")
         }
         let sandbox = "/usr/bin/sandbox-exec"
@@ -89,6 +92,70 @@ final class ZModemTransfer {
         }
     }
 
+    /// 默认工具查找顺序：MACXTERM_LRZSZ_BIN（显式覆盖，可目录或直接文件）→ /opt/homebrew/bin → /usr/local/bin → PATH 目录。
+    /// 所有候选都必须 realpath 解析后是属主/组/其他可执行的真实普通文件，符号链接本身或目录不会被执行。
+    static func defaultToolDirectories(environment: [String: String]) -> [URL] {
+        var directories: [URL] = ["/opt/homebrew/bin", "/usr/local/bin"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+        let path = environment["PATH"] ?? ""
+        for entry in path.split(separator: ":", omittingEmptySubsequences: true) {
+            let value = String(entry)
+            guard value.hasPrefix("/") else { continue }
+            let url = URL(fileURLWithPath: value, isDirectory: true)
+            if !directories.contains(where: { $0.standardizedFileURL.path == url.standardizedFileURL.path }) {
+                directories.append(url)
+            }
+        }
+        return directories
+    }
+
+    private static func locateTool(name: String, explicitDirectories: [URL]?, environment: [String: String]) -> URL? {
+        if let explicitDirectories {
+            for directory in explicitDirectories {
+                if let tool = validateTool(directory.appendingPathComponent(name)) { return tool }
+            }
+            return nil
+        }
+        if let override = environment["MACXTERM_LRZSZ_BIN"], !override.isEmpty, !override.utf8.contains(0) {
+            let overrideURL = URL(fileURLWithPath: override)
+            var info = stat()
+            if let real = realpath(overrideURL.path, nil) {
+                let resolvedURL = URL(fileURLWithPath: String(cString: real))
+                free(real)
+                if stat(resolvedURL.path, &info) == 0 {
+                    let type = info.st_mode & S_IFMT
+                    if type == S_IFDIR {
+                        if let tool = validateTool(overrideURL.appendingPathComponent(name)) { return tool }
+                    } else if type == S_IFREG {
+                        // 直接文件：拒绝明显属于反方向的可执行文件，避免把 sz 当 rz 启动；未知名称按显式覆盖接受。
+                        let resolvedName = resolvedURL.lastPathComponent
+                        let originalName = overrideURL.lastPathComponent
+                        let opposite: Set<String> = name == "sz" ? ["rz", "lrz"] : ["sz", "lsz"]
+                        if !opposite.contains(resolvedName) && !opposite.contains(originalName),
+                           let tool = validateTool(overrideURL) {
+                            return tool
+                        }
+                    }
+                }
+            }
+        }
+        for directory in defaultToolDirectories(environment: environment) {
+            if let tool = validateTool(directory.appendingPathComponent(name)) { return tool }
+        }
+        return nil
+    }
+
+    private static func validateTool(_ url: URL) -> URL? {
+        guard url.isFileURL, !url.path.utf8.contains(0) else { return nil }
+        guard let real = realpath(url.path, nil) else { return nil }
+        let resolved = String(cString: real)
+        free(real)
+        var info = stat()
+        guard stat(resolved, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, access(resolved, X_OK) == 0 else {
+            return nil
+        }
+        return URL(fileURLWithPath: resolved)
+    }
+
     // Foundation strips /private from /private/var; sandbox filters need the kernel path.
     private static func canonicalPath(_ url: URL) throws -> String {
         guard let path = realpath(url.path, nil) else { throw ZModemError.invalidPath(url) }
@@ -117,13 +184,27 @@ final class ZModemTransfer {
     }
 
     func cancel() {
+        stateLock.withLock { cancellationRequested = true }
         if process.isRunning { process.terminate() }
+    }
+
+    /// 在后台队列有界等待子进程退出，避免异常环境里 waitUntilExit 永久阻塞；超时后 SIGKILL。
+    private func waitForTermination(timeout: TimeInterval) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning && Date() < deadline {
+            usleep(5_000)
+        }
+        if process.isRunning {
+            kill(process.processIdentifier, SIGKILL)
+        }
+        process.waitUntilExit()
     }
 
     /// Call once after draining output. Only publish complete files after a successful exit.
     func finish() throws -> [URL] {
         try input.fileHandleForWriting.close()
-        process.waitUntilExit()
+        let wasCancelled = stateLock.withLock { cancellationRequested }
+        waitForTermination(timeout: wasCancelled ? 2 : 30)
         defer { try? FileManager.default.removeItem(at: staging) }
         guard process.terminationReason == .exit, process.terminationStatus == 0 else {
             throw ZModemError.transferFailed(process.terminationStatus)

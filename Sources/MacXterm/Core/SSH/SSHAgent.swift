@@ -5,9 +5,14 @@ import Darwin
 /// 仅实现列密钥与请求签名；由 SSHConnection 通过 vendored NIOSSH 的自定义签名入口接入公钥认证。
 public struct SSHAgentClient: Sendable {
     private let socketPath: String
+    private let socketTimeout: TimeInterval
 
-    public init(socketPath: String? = nil) {
+    /// - Parameters:
+    ///   - socketPath: agent 的 AF_UNIX 路径；省略时读取 `SSH_AUTH_SOCK`。
+    ///   - timeout: 单次 socket 收发超时（秒），默认 5 秒；必须是有限正数，否则回退为 5 秒。
+    public init(socketPath: String? = nil, timeout: TimeInterval = 5) {
         self.socketPath = socketPath ?? ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"] ?? ""
+        self.socketTimeout = timeout.isFinite && timeout > 0 ? timeout : 5
     }
 
     public var isAvailable: Bool { !socketPath.isEmpty }
@@ -87,8 +92,10 @@ public struct SSHAgentClient: Sendable {
         defer { close(fd) }
         var noSigPipe: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        // agent 无响应时不能永久阻塞调用方；收发超时统一为 5 秒。
-        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        // agent 无响应时不能永久阻塞调用方；收发超时为构造时配置（默认 5 秒）。
+        let wholeSeconds = Int(socketTimeout)
+        let fractionalMicros = Int32(min(999_999, max(0, ((socketTimeout - Double(wholeSeconds)) * 1_000_000).rounded())))
+        var timeout = timeval(tv_sec: wholeSeconds, tv_usec: fractionalMicros)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         var addr = sockaddr_un()

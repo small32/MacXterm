@@ -122,9 +122,15 @@ public final class PtySession {
     }
 
     public func write(_ text: String) {
+        write(data: Data(text.utf8))
+    }
+
+    /// 原样写入字节：ZModem 等二进制协议与 UTF-8 键盘输入共用同一待写队列，不做文本解码。
+    public func write(data: Data) {
+        guard !data.isEmpty else { return }
         synchronized {
             guard let master else { return }
-            pending.append(contentsOf: text.utf8)
+            pending.append(contentsOf: data)
             if writeSource == nil { flush(master) }
         }
     }

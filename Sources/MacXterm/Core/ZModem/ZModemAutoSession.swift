@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 enum ZModemAutoError: LocalizedError, Equatable {
@@ -14,6 +15,28 @@ enum ZModemAutoOutcome: Equatable {
     case completed(files: [URL])
     case cancelled(reason: String?)
     case failed(reason: String)
+}
+
+/// 自动会话的累计字节数：sent 为本地引擎读出发往对端的字节，received 为从对端写入本地引擎的字节。
+struct ZModemProgress: Equatable, Sendable {
+    let bytesSentToPeer: Int
+    let bytesReceivedFromPeer: Int
+}
+
+/// 最近一次在 ZModem 面板选择题本地发送文件（或成功发起发送）的记录；面板与终端共享。
+final class ZModemSendSourceStore: @unchecked Sendable {
+    static let shared = ZModemSendSourceStore()
+    private let lock = NSLock()
+    private var stored: URL?
+
+    var pendingSendFile: URL? {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
+    }
+
+    func clear() {
+        lock.withLock { stored = nil }
+    }
 }
 
 /// 自动会话依赖的最小引擎接口，生产环境由 ZModemTransfer 实现，测试可注入阻塞式假引擎。
@@ -34,25 +57,32 @@ struct ZModemAutoConfiguration {
     var pendingSendFile: () -> URL?
     /// 在后台队列创建真实或假引擎。
     var makeEngine: (ZModemTransfer.Direction) throws -> any ZModemEngine
+    /// 主线程进度回调的最小间隔，测试可设为 0。
+    var progressInterval: TimeInterval = 0.1
 
     init(receiveDirectory: @escaping () throws -> URL = { try ZModemAutoSession.defaultReceiveDirectory() },
          pendingSendFile: @escaping () -> URL? = { nil },
-         makeEngine: @escaping (ZModemTransfer.Direction) throws -> any ZModemEngine = { try ZModemTransfer($0) }) {
+         makeEngine: @escaping (ZModemTransfer.Direction) throws -> any ZModemEngine = { try ZModemTransfer($0) },
+         progressInterval: TimeInterval = 0.1) {
         self.receiveDirectory = receiveDirectory
         self.pendingSendFile = pendingSendFile
         self.makeEngine = makeEngine
+        self.progressInterval = progressInterval
     }
 }
 
 /// 自动接管的驱动会话：writerQueue 负责建引擎与阻塞写，readerQueue 负责阻塞读；
 /// 两者都不占用主线程，取消通过终止引擎让阻塞的管道调用返回。
 final class ZModemAutoSession: @unchecked Sendable {
-    static let abortSequence = Data(repeating: 0x18, count: 5)
+    // lrzsz 对端需要连续 10 个 CAN 才判定中止（实测 5 个会被忽略，远端 sz 继续等待/发送）。
+    static let abortSequence = Data(repeating: 0x18, count: 10)
 
     private let direction: ZModemDirection
     private let configuration: ZModemAutoConfiguration
     private let onOutput: (Data) -> Void
     private let onCompletion: (ZModemAutoOutcome) -> Void
+    private let onProgress: ((ZModemProgress) -> Void)?
+    private let progressInterval: TimeInterval
     private let writerQueue: DispatchQueue
     private let readerQueue: DispatchQueue
     private let condition = NSCondition()
@@ -64,15 +94,22 @@ final class ZModemAutoSession: @unchecked Sendable {
     private var readerDone = false
     private var readError: Error?
     private var engine: (any ZModemEngine)?
+    private var bytesSentToPeer = 0
+    private var bytesReceivedFromPeer = 0
+    private var progressScheduled = false
+    private var lastProgressDelivery: TimeInterval = 0
 
     init(direction: ZModemDirection,
          configuration: ZModemAutoConfiguration,
          onOutput: @escaping (Data) -> Void,
-         onCompletion: @escaping (ZModemAutoOutcome) -> Void) {
+         onCompletion: @escaping (ZModemAutoOutcome) -> Void,
+         onProgress: ((ZModemProgress) -> Void)? = nil) {
         self.direction = direction
         self.configuration = configuration
         self.onOutput = onOutput
         self.onCompletion = onCompletion
+        self.onProgress = onProgress
+        self.progressInterval = max(0, configuration.progressInterval)
         let suffix = UUID().uuidString
         writerQueue = DispatchQueue(label: "macxterm.zmodem.auto.writer.\(suffix)", qos: .userInitiated)
         readerQueue = DispatchQueue(label: "macxterm.zmodem.auto.reader.\(suffix)", qos: .userInitiated)
@@ -114,24 +151,89 @@ final class ZModemAutoSession: @unchecked Sendable {
         activeEngine?.cancel()
     }
 
-    static func defaultReceiveDirectory(fileManager: FileManager = .default) throws -> URL {
+    static func defaultReceiveDirectory(fileManager: FileManager = .default,
+                                         environment: [String: String] = ProcessInfo.processInfo.environment) throws -> URL {
+        if let override = environment["MACXTERM_ZMODEM_DIR"], !override.isEmpty, override.hasPrefix("/") {
+            return try prepareReceiveDirectory(URL(fileURLWithPath: override), fileManager: fileManager)
+        }
         let downloads = fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
         let directory = downloads.appendingPathComponent("MacXterm ZModem", isDirectory: true)
-        var isDirectory: ObjCBool = false
-        if fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory) {
-            let attributes = try fileManager.attributesOfItem(atPath: directory.path)
-            guard isDirectory.boolValue,
-                  attributes[.type] as? FileAttributeType == .typeDirectory else {
+        return try prepareReceiveDirectory(directory, fileManager: fileManager)
+    }
+
+    /// 接收目录只接受真实目录：最终路径为符号链接时拒绝，缺失部分逐级以 0700 创建，已存在的专用目录尽力收紧为 0700。
+    private static func prepareReceiveDirectory(_ directory: URL, fileManager: FileManager) throws -> URL {
+        guard directory.isFileURL, !directory.path.utf8.contains(0), directory.path.hasPrefix("/") else {
+            throw ZModemError.invalidPath(directory)
+        }
+        let path = directory.path
+        var info = stat()
+        if lstat(path, &info) == 0 {
+            let type = info.st_mode & S_IFMT
+            guard type == S_IFDIR else { throw ZModemError.invalidPath(directory) }
+            guard let real = realpath(path, nil) else { throw ZModemError.invalidPath(directory) }
+            let canonical = URL(fileURLWithPath: String(cString: real), isDirectory: true)
+            free(real)
+            guard !protectedReceiveDirectories.contains(canonical.path) else {
                 throw ZModemError.invalidPath(directory)
             }
             // 专用接收目录即使已存在也尽力收紧为仅属主可访问；失败不阻止传输（文件本身仍为 0600）。
-            try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-            return directory
+            try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: canonical.path)
+            return canonical
         }
-        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true,
-                                        attributes: [.posixPermissions: 0o700])
-        return directory
+        guard errno == ENOENT else { throw ZModemError.invalidPath(directory) }
+
+        // 找到最近的存在祖先并解析系统级别名（如 /var -> /private/var），再逐级创建缺失部分。
+        var ancestor = directory
+        var missing: [String] = []
+        while true {
+            if lstat(ancestor.path, &info) == 0 {
+                let type = info.st_mode & S_IFMT
+                if type == S_IFLNK {
+                    // 系统别名（/var、/tmp）允许作为祖先，由 realpath 解析为真实目录。
+                    guard let resolved = realpath(ancestor.path, nil) else { throw ZModemError.invalidPath(directory) }
+                    let resolvedURL = URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+                    free(resolved)
+                    ancestor = resolvedURL
+                    break
+                }
+                guard type == S_IFDIR else { throw ZModemError.invalidPath(directory) }
+                break
+            }
+            guard errno == ENOENT else { throw ZModemError.invalidPath(directory) }
+            let parent = ancestor.deletingLastPathComponent()
+            guard parent.path != ancestor.path else { throw ZModemError.invalidPath(directory) }
+            missing.insert(ancestor.lastPathComponent, at: 0)
+            ancestor = parent
+        }
+        guard let realAncestor = realpath(ancestor.path, nil) else { throw ZModemError.invalidPath(directory) }
+        var current = URL(fileURLWithPath: String(cString: realAncestor), isDirectory: true)
+        free(realAncestor)
+        for (offset, component) in missing.enumerated() {
+            current.appendPathComponent(component, isDirectory: true)
+            if mkdir(current.path, 0o700) == 0 {
+                try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: current.path)
+                continue
+            }
+            guard errno == EEXIST else { throw ZModemError.invalidPath(directory) }
+            var created = stat()
+            guard lstat(current.path, &created) == 0, (created.st_mode & S_IFMT) == S_IFDIR else {
+                throw ZModemError.invalidPath(directory)
+            }
+            if offset == missing.count - 1 {
+                try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: current.path)
+            }
+        }
+        guard !protectedReceiveDirectories.contains(current.path) else {
+            throw ZModemError.invalidPath(directory)
+        }
+        return current
     }
+
+    private static let protectedReceiveDirectories: Set<String> = [
+        "/", "/System", "/Library", "/Applications", "/Users", "/private", "/private/tmp", "/private/var",
+        "/tmp", "/var", "/usr", "/bin", "/sbin", "/opt", "/etc", "/dev", "/cores"
+    ]
 
     static func describe(_ error: Error) -> String {
         if let error = error as? ZModemAutoError {
@@ -220,6 +322,7 @@ final class ZModemAutoSession: @unchecked Sendable {
             condition.unlock()
             do {
                 try engine.writeFromPeer(chunk)
+                recordProgress(received: chunk.count)
             } catch {
                 // 本地进程可能已成功退出，写端 EPIPE 不应盖过 finish 的退出状态。
                 return
@@ -232,7 +335,10 @@ final class ZModemAutoSession: @unchecked Sendable {
             if isCancelled { break }
             do {
                 guard let chunk = try engine.readForPeer() else { break }
-                if !chunk.isEmpty { deliverToPeer(chunk) }
+                if !chunk.isEmpty {
+                    recordProgress(sent: chunk.count)
+                    deliverToPeer(chunk)
+                }
             } catch {
                 let wasCancelled = isCancelled
                 if !wasCancelled { engine.cancel() }
@@ -241,6 +347,39 @@ final class ZModemAutoSession: @unchecked Sendable {
             }
         }
         markReaderDone(error: nil)
+    }
+
+    /// 合并高频读写为至多每 progressInterval 一次主线程回调；完成时由 complete 再投递最终快照。
+    private func recordProgress(sent: Int = 0, received: Int = 0) {
+        var delay: TimeInterval?
+        condition.lock()
+        bytesSentToPeer += sent
+        bytesReceivedFromPeer += received
+        if !progressScheduled && !finished {
+            let now = ProcessInfo.processInfo.systemUptime
+            delay = max(0, progressInterval - (now - lastProgressDelivery))
+            progressScheduled = true
+        }
+        condition.unlock()
+        guard let delay else { return }
+        if delay <= 0 {
+            DispatchQueue.main.async { [weak self] in self?.flushProgress() }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.flushProgress() }
+        }
+    }
+
+    private func flushProgress() {
+        condition.lock()
+        progressScheduled = false
+        if finished {
+            condition.unlock()
+            return
+        }
+        let snapshot = ZModemProgress(bytesSentToPeer: bytesSentToPeer, bytesReceivedFromPeer: bytesReceivedFromPeer)
+        lastProgressDelivery = ProcessInfo.processInfo.systemUptime
+        condition.unlock()
+        onProgress?(snapshot)
     }
 
     private func deliverToPeer(_ data: Data) {
@@ -321,6 +460,8 @@ final class ZModemAutoSession: @unchecked Sendable {
         }
         finished = true
         let sendAbort = notifyPeerAbort && !cancelled
+        let finalProgress = ZModemProgress(bytesSentToPeer: bytesSentToPeer, bytesReceivedFromPeer: bytesReceivedFromPeer)
+        let hasProgress = bytesSentToPeer > 0 || bytesReceivedFromPeer > 0
         condition.unlock()
         if sendAbort {
             DispatchQueue.main.async { [weak self] in
@@ -328,7 +469,10 @@ final class ZModemAutoSession: @unchecked Sendable {
             }
         }
         DispatchQueue.main.async { [weak self] in
-            self?.onCompletion(outcome)
+            guard let self else { return }
+            // 最终快照先于结果投递，视图可在结果文案覆盖前拿到完整字节数。
+            if hasProgress { self.onProgress?(finalProgress) }
+            self.onCompletion(outcome)
         }
     }
 }

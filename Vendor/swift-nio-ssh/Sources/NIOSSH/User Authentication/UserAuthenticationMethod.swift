@@ -258,6 +258,39 @@ extension SSHMessage.UserAuthRequestMessage {
             self.method = .none
         }
     }
+
+    /// Builds a userauth request without blocking the event loop on custom signing.
+    ///
+    /// Password and none offers are built inline. Public-key offers are built once signing succeeds:
+    /// built-in keys and synchronous custom signers still complete inline, while asynchronous custom
+    /// signers fulfill the returned future on `eventLoop` whenever their signing operation finishes.
+    /// If signing fails the future fails and no userauth request is produced or sent.
+    static func future(
+        request: NIOSSHUserAuthenticationOffer,
+        sessionID: ByteBuffer,
+        on eventLoop: EventLoop
+    ) -> EventLoopFuture<SSHMessage.UserAuthRequestMessage> {
+        guard case .privateKey(let privateKeyRequest) = request.offer else {
+            do {
+                return eventLoop.makeSucceededFuture(try SSHMessage.UserAuthRequestMessage(request: request, sessionID: sessionID))
+            } catch {
+                return eventLoop.makeFailedFuture(error)
+            }
+        }
+        let dataToSign = UserAuthSignablePayload(
+            sessionIdentifier: sessionID,
+            userName: request.username,
+            serviceName: "ssh-connection",
+            publicKey: privateKeyRequest.publicKey
+        )
+        return privateKeyRequest.privateKey.sign(dataToSign, on: eventLoop).map { signature in
+            SSHMessage.UserAuthRequestMessage(
+                username: request.username,
+                service: "ssh-connection",
+                method: .publicKey(.known(key: privateKeyRequest.publicKey, signature: signature))
+            )
+        }
+    }
 }
 
 /// The outcome of a user authentication attempt.

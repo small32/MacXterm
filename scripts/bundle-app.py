@@ -194,6 +194,17 @@ def main():
                 "LSMinimumSystemVersion": "13.0",
                 "NSHighResolutionCapable": True,
             }, f)
+        # SwiftPM 把资源包生成在可执行文件旁；Bundle.module 在 .app 中只查找 Contents/Resources。
+        product_dir = args.executable.resolve().parent
+        resource_bundles = sorted(p for p in product_dir.glob("*.bundle") if p.is_dir())
+        if not any(p.name == "MacXterm_MacXterm.bundle" for p in resource_bundles):
+            raise RuntimeError(f"缺少 SwiftPM 资源包 MacXterm_MacXterm.bundle（{product_dir}）")
+        for bundle in resource_bundles:
+            dest = resources / bundle.name
+            if dest.exists():
+                shutil.rmtree(dest)
+            shutil.copytree(bundle, dest, symlinks=True)
+        print(f"已打包资源包：{', '.join(p.name for p in resource_bundles)}", flush=True)
     bundle_freerdp(args.freerdp_prefix.resolve(), resources)
     if not args.freerdp_only:
         run("codesign", "--force", "--deep", "--sign", "-", "--timestamp=none", app)

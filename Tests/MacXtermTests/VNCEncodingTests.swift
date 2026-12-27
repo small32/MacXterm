@@ -3,6 +3,7 @@ import Foundation
 import CoreGraphics
 import ImageIO
 import Darwin
+import zlib
 @testable import MacXterm
 
 // 编码向量由独立的 Python zlib 脚本预生成；仅 ZRLE 向量是压缩负载，测试中再补 4 字节长度前缀。
@@ -95,6 +96,33 @@ private func vncCompactLength(_ value: Int) -> [UInt8] {
     return [UInt8(first | 0x80), UInt8(second | 0x80), UInt8((value >> 14) & 0xff)]
 }
 
+private func vncDeflateForTest(_ input: [UInt8], level: Int32 = 6, windowBits: Int32) -> [UInt8] {
+    var stream = z_stream()
+    let initStatus = deflateInit2_(&stream, level, Z_DEFLATED, windowBits, 8, Z_DEFAULT_STRATEGY,
+                                   ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
+    precondition(initStatus == Z_OK, "cannot initialize deflate")
+    defer { deflateEnd(&stream) }
+    var output: [UInt8] = []
+    var status: Int32 = Z_OK
+    input.withUnsafeBufferPointer { inputBuffer in
+        stream.next_in = UnsafeMutablePointer(mutating: inputBuffer.baseAddress)
+        stream.avail_in = uInt(input.count)
+        while true {
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            chunk.withUnsafeMutableBufferPointer { outBuffer in
+                stream.next_out = outBuffer.baseAddress
+                stream.avail_out = uInt(outBuffer.count)
+                status = zlib.deflate(&stream, Z_SYNC_FLUSH)
+                let produced = outBuffer.count - Int(stream.avail_out)
+                output.append(contentsOf: outBuffer[..<produced])
+            }
+            if status != Z_OK || stream.avail_out > 0 { break }
+        }
+    }
+    precondition(status == Z_OK && stream.avail_in == 0, "sync flush failed")
+    return output
+}
+
 private struct VNCTestCanvas {
     let width: Int
     let height: Int
@@ -158,7 +186,7 @@ private func vncAssertDesktopError(_ expression: @autoclosure () throws -> Void,
 }
 
 /// 生成 2×2 象限测试 JPEG：左上红、右上绿、左下蓝、右下黄。JPEG 有损，只用于容差断言。
-private func vncMakeTestJPEG(width: Int, height: Int) -> [UInt8] {
+private func vncMakeTestJPEG(width: Int, height: Int, orientation: Int? = nil) -> [UInt8] {
     var pixels = [UInt8](repeating: 255, count: width * height * 4)
     for y in 0..<height {
         for x in 0..<width {
@@ -185,8 +213,9 @@ private func vncMakeTestJPEG(width: Int, height: Int) -> [UInt8] {
     guard let destination = CGImageDestinationCreateWithData(output, "public.jpeg" as CFString, 1, nil) else {
         preconditionFailure("cannot create JPEG destination")
     }
-    CGImageDestinationAddImage(destination, image,
-                               [kCGImageDestinationLossyCompressionQuality: 1.0] as CFDictionary)
+    var properties: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 1.0]
+    if let orientation { properties[kCGImagePropertyOrientation] = orientation }
+    CGImageDestinationAddImage(destination, image, properties as CFDictionary)
     precondition(CGImageDestinationFinalize(destination), "cannot encode JPEG fixture")
     return [UInt8](output as Data)
 }
@@ -698,6 +727,26 @@ final class VNCEncodingTests: XCTestCase {
         }
     }
 
+    func testZRLEIndependentWrappedStreamsReplaceUnfinishedStream() throws {
+        let width = 8, height = 4
+        let decoder = VNCEncodingDecoder(width: width, height: height)
+        var fb = Data(count: width * height * 4)
+        var expected = VNCTestCanvas(width: width, height: height)
+        let tiles: [[UInt8]] = [[0x01, 90, 91, 92], [0x01, 93, 94, 95], [0x01, 96, 97, 98]]
+        let streams = tiles.map { vncDeflateForTest($0, windowBits: MAX_WBITS) }
+        for stream in streams { XCTAssertTrue(vncLooksLikeZlibHeader(stream)) }
+        try vncDecode(decoder, vncZRLEWire(streams[0]), encoding: 16, w: width, h: height, fb: &fb)
+        expected.fill(x: 0, y: 0, w: width, h: height, (90, 91, 92))
+        XCTAssertEqual(Array(fb), expected.pixels)
+        // 前一条带头流未收到流结束标记，新矩形仍以全新带头流独立压缩。
+        try vncDecode(decoder, vncZRLEWire(streams[1]), encoding: 16, x: 2, y: 1, w: 4, h: 2, fb: &fb)
+        expected.fill(x: 2, y: 1, w: 4, h: 2, (93, 94, 95))
+        XCTAssertEqual(Array(fb), expected.pixels)
+        try vncDecode(decoder, vncZRLEWire(streams[2]), encoding: 16, x: 0, y: 2, w: 2, h: 2, fb: &fb)
+        expected.fill(x: 0, y: 2, w: 2, h: 2, (96, 97, 98))
+        XCTAssertEqual(Array(fb), expected.pixels)
+    }
+
     func testZRLEMalformedAndReservedSubencodingsThrow() {
         let decoder = VNCEncodingDecoder(width: 4, height: 4)
         var fb = Data(count: 4 * 4 * 4)
@@ -881,6 +930,40 @@ final class VNCEncodingTests: XCTestCase {
         XCTAssertEqual(Array(fb), expected.pixels)
     }
 
+    func testTightRawPersistentStreamContinuesWhenChunkStartsWithZlibHeader() throws {
+        var payload = [UInt8](repeating: 0x50, count: 32)
+        payload += [0x78, 0x9c]
+        payload += [UInt8](repeating: 0x51, count: 40)
+        let compressed = vncDeflateForTest(payload, level: 0, windowBits: -MAX_WBITS)
+        guard let split = compressed.indices.dropLast().first(where: {
+            compressed[$0] == 0x78 && compressed[$0 + 1] == 0x9c
+        }) else {
+            XCTFail("stored block payload marker missing")
+            return
+        }
+        let firstChunk = Array(compressed[..<split])
+        let continuation = Array(compressed[split...])
+        XCTAssertFalse(vncLooksLikeZlibHeader(firstChunk))
+        XCTAssertTrue(vncLooksLikeZlibHeader(continuation))
+        let state = VNCTightStreamState()
+        let first = try state.inflate(streamID: 0, input: firstChunk, maxOutput: payload.count)
+        XCTAssertEqual(first, Array(payload[..<32]))
+        let second = try state.inflate(streamID: 0, input: continuation, maxOutput: payload.count)
+        XCTAssertEqual(first + second, payload)
+    }
+
+    func testZlibInflateRejectsOversizedOutputAndInvalidatesFailedStream() throws {
+        let payload = [UInt8](repeating: 0x5a, count: 70_000)
+        let compressed = vncDeflateForTest(payload, windowBits: MAX_WBITS)
+        let stream = VNCZlibInflateStream()
+        try stream.reset(rawDeflate: false)
+        // 70000 字节跨过 64 KiB 输出缓冲：超限发生在已解出部分数据之后。
+        vncAssertDesktopError(try _ = stream.inflate(compressed, maxOutput: payload.count - 1), .invalidFrame)
+        vncAssertDesktopError(try _ = stream.inflate(compressed, maxOutput: payload.count * 2), .invalidState)
+        try stream.reset(rawDeflate: false)
+        XCTAssertEqual(try stream.inflate(compressed, maxOutput: payload.count), payload)
+    }
+
     func testTightJPEGCompressionAndRectangleAdaptation() throws {
         // 原生尺寸 24×16。
         do {
@@ -924,6 +1007,53 @@ final class VNCEncodingTests: XCTestCase {
             let bottomRight = pixel(21, 13)
             XCTAssertGreaterThan(bottomRight[0], 150); XCTAssertGreaterThan(bottomRight[1], 150); XCTAssertLessThan(bottomRight[2], 110)
         }
+    }
+
+    func testTightJPEGRejectsOversizedSourceDimensions() throws {
+        let sourceWidth = 24, sourceHeight = 16
+        let jpeg = vncMakeTestJPEG(width: sourceWidth, height: sourceHeight)
+        let wire = [UInt8]([0x90]) + vncCompactLength(jpeg.count) + jpeg
+        func assertRejected(_ decoder: VNCEncodingDecoder, file: StaticString = #filePath, line: UInt = #line) {
+            var fb = Data([UInt8](repeating: 0xA5, count: decoder.width * decoder.height * 4))
+            let untouched = fb
+            vncAssertDesktopError(try vncDecode(decoder, wire, encoding: 7, w: decoder.width, h: decoder.height,
+                                                 fb: &fb), .invalidFrame, file: file, line: line)
+            XCTAssertEqual(fb, untouched, file: file, line: line)
+        }
+        assertRejected(VNCEncodingDecoder(width: sourceWidth, height: sourceHeight,
+                                          maxJPEGSourcePixels: sourceWidth * sourceHeight - 1))
+        assertRejected(VNCEncodingDecoder(width: sourceWidth, height: sourceHeight,
+                                          maxJPEGSourceEdge: sourceWidth - 1))
+        assertRejected(VNCEncodingDecoder(width: 8, height: 4, maxJPEGSourceToTargetRatio: 2))
+
+        let decoder = VNCEncodingDecoder(width: 12, height: 8, maxJPEGSourcePixels: sourceWidth * sourceHeight,
+                                         maxJPEGSourceEdge: sourceWidth, maxJPEGSourceToTargetRatio: 2)
+        var fb = Data(count: 12 * 8 * 4)
+        try vncDecode(decoder, wire, encoding: 7, w: 12, h: 8, fb: &fb)
+        let pixels = Array(fb)
+        for index in stride(from: 3, to: pixels.count, by: 4) { XCTAssertEqual(pixels[index], 255) }
+        func pixel(_ x: Int, _ y: Int) -> [UInt8] { Array(pixels[((y * 12 + x) * 4)..<((y * 12 + x) * 4 + 4)]) }
+        let topLeft = pixel(2, 2)
+        XCTAssertGreaterThan(topLeft[0], 150); XCTAssertLessThan(topLeft[1], 110); XCTAssertLessThan(topLeft[2], 110)
+        let topRight = pixel(9, 2)
+        XCTAssertGreaterThan(topRight[1], 150); XCTAssertLessThan(topRight[0], 110); XCTAssertLessThan(topRight[2], 110)
+        let bottomLeft = pixel(2, 5)
+        XCTAssertGreaterThan(bottomLeft[2], 150); XCTAssertLessThan(bottomLeft[0], 110); XCTAssertLessThan(bottomLeft[1], 110)
+        let bottomRight = pixel(9, 5)
+        XCTAssertGreaterThan(bottomRight[0], 150); XCTAssertGreaterThan(bottomRight[1], 150); XCTAssertLessThan(bottomRight[2], 110)
+    }
+
+    func testTightJPEGBoundsUseEXIFDisplayDimensions() throws {
+        let jpeg = vncMakeTestJPEG(width: 24, height: 16, orientation: 6)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(Data(jpeg) as CFData, nil))
+        let properties = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+        XCTAssertEqual((properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue, 6)
+        let wire = [UInt8]([0x90]) + vncCompactLength(jpeg.count) + jpeg
+        let decoder = VNCEncodingDecoder(width: 16, height: 24, maxJPEGSourcePixels: 24 * 16,
+                                         maxJPEGSourceEdge: 24, maxJPEGSourceToTargetRatio: 1)
+        var fb = Data(count: 16 * 24 * 4)
+        try vncDecode(decoder, wire, encoding: 7, w: 16, h: 24, fb: &fb)
+        for index in stride(from: 3, to: fb.count, by: 4) { XCTAssertEqual(fb[index], 255) }
     }
 
     func testTightRejectsUnsupportedSubencodingsAndMalformedData() {

@@ -69,9 +69,28 @@ public struct NIOSSHPrivateKey: Sendable {
     ///     algorithm (for example `rsa-sha2-512`), while `publicKeyBlob` still starts with `ssh-rsa`.
     ///   - signer: Signs the raw userauth signable payload and returns the SSH wire-format signature blob
     ///     (`string signature algorithm` followed by `string signature`). Invoked on the channel's event loop.
+    ///     This synchronous entry point must not block; use ``init(publicKeyBlob:algorithm:asyncSigner:)`` for
+    ///     signers that may wait on a socket, hardware token, or other slow resource.
     public init(publicKeyBlob: Data, algorithm: String, signer: @escaping @Sendable (Data) throws -> Data) {
         let publicKey = NIOSSHPublicKey(backingKey: .custom(algorithm: algorithm, blob: publicKeyBlob))
-        self.backingKey = .custom(publicKey: publicKey, signer: signer)
+        self.backingKey = .custom(publicKey: publicKey, signer: .synchronous(signer))
+    }
+
+    /// Creates a private key whose custom signing operation completes asynchronously.
+    ///
+    /// This is intended for signers that can block, such as ssh-agent sockets or hardware tokens. `signer` is
+    /// invoked on the channel's event loop with the raw userauth signable payload and a promise that must be
+    /// fulfilled exactly once with the SSH wire-format signature blob (`string signature algorithm` followed by
+    /// `string signature`). The implementation must return promptly, offloading blocking work to another queue
+    /// or thread; it must never wait on the event loop. The event loop does not block on the promise: no
+    /// `SSH_MSG_USERAUTH_REQUEST` is written until the promise succeeds, and a failure aborts authentication.
+    public init(
+        publicKeyBlob: Data,
+        algorithm: String,
+        asyncSigner: @escaping @Sendable (Data, EventLoopPromise<Data>) -> Void
+    ) {
+        let publicKey = NIOSSHPublicKey(backingKey: .custom(algorithm: algorithm, blob: publicKeyBlob))
+        self.backingKey = .custom(publicKey: publicKey, signer: .asynchronous(asyncSigner))
     }
 
     // The algorithms that apply to this host key.
@@ -107,8 +126,18 @@ extension NIOSSHPrivateKey {
         #if canImport(Darwin)
         case secureEnclaveP256(SecureEnclave.P256.Signing.PrivateKey)
         #endif
-        case custom(publicKey: NIOSSHPublicKey, signer: @Sendable (Data) throws -> Data)
+        case custom(publicKey: NIOSSHPublicKey, signer: NIOSSHCustomSigner)
     }
+}
+
+/// A caller-supplied signing operation for `NIOSSHPrivateKey`.
+///
+/// Synchronous signers run inline on the event loop, preserving the original custom-key API. Asynchronous
+/// signers receive an `EventLoopPromise` and are expected to complete it later from wherever their work
+/// finishes; user authentication waits on the future without blocking the event loop.
+internal enum NIOSSHCustomSigner: Sendable {
+    case synchronous(@Sendable (Data) throws -> Data)
+    case asynchronous(@Sendable (Data, EventLoopPromise<Data>) -> Void)
 }
 
 extension NIOSSHPrivateKey {
@@ -167,8 +196,42 @@ extension NIOSSHPrivateKey {
             return NIOSSHSignature(backingSignature: .ecdsaP256(signature))
         #endif
         case .custom(_, let signer):
-            let signature = try signer(Data(payload.bytes.readableBytesView))
-            return NIOSSHSignature(backingSignature: .custom(signature))
+            switch signer {
+            case .synchronous(let sign):
+                let signature = try sign(Data(payload.bytes.readableBytesView))
+                return NIOSSHSignature(backingSignature: .custom(signature))
+            case .asynchronous:
+                throw NIOSSHError.unknownPublicKey(algorithm: "asynchronous custom signer must be invoked via sign(_:on:)")
+            }
+        }
+    }
+
+    /// Signs a userauth payload, letting asynchronous custom signers finish off the event loop.
+    ///
+    /// Built-in keys and synchronous custom signers complete inline, exactly as before. For keys created with
+    /// ``NIOSSHPrivateKey/init(publicKeyBlob:algorithm:asyncSigner:)`` the signer is invoked on `eventLoop` and the
+    /// returned future is fulfilled on that loop once the signer's promise completes. The event loop is never
+    /// blocked waiting for the signature (or for anything else the signer does).
+    func sign(_ payload: UserAuthSignablePayload, on eventLoop: EventLoop) -> EventLoopFuture<NIOSSHSignature> {
+        guard case .custom(_, .asynchronous(let signer)) = self.backingKey else {
+            do {
+                return eventLoop.makeSucceededFuture(try self.sign(payload))
+            } catch {
+                return eventLoop.makeFailedFuture(error)
+            }
+        }
+        let payloadBytes = Data(payload.bytes.readableBytesView)
+        let promise = eventLoop.makePromise(of: Data.self)
+        if eventLoop.inEventLoop {
+            signer(payloadBytes, promise)
+        } else {
+            // Preserve the documented contract (signer runs on `eventLoop`) even for callers outside the loop.
+            eventLoop.execute {
+                signer(payloadBytes, promise)
+            }
+        }
+        return promise.futureResult.map { signature in
+            NIOSSHSignature(backingSignature: .custom(signature))
         }
     }
 }

@@ -835,6 +835,8 @@ public final class MXZModemPanelController: MXLongTailPanelController {
     private let progress = NSProgressIndicator()
     private let progressLabel = mxLabel("待启动", size: 11, color: MXTheme.palette.secondary)
     private let statusLabel = mxLabel("请选择本地文件/目录", size: 11, color: MXTheme.palette.secondary)
+    /// 测试可注入文件选择结果；生产环境为 nil 时弹 NSOpenPanel。
+    var localFilePicker: ((_ allowFiles: Bool) -> URL?)?
     private lazy var startButton = mxButton("开始传输", target: self, action: #selector(startTransfer))
     private lazy var cancelButton = mxButton("取消", target: self, action: #selector(cancelTransfer))
 
@@ -917,13 +919,29 @@ public final class MXZModemPanelController: MXLongTailPanelController {
         localField.stringValue = ""
     }
 
-    @objc private func chooseLocal() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = modePopup.indexOfSelectedItem == 0
-        panel.canChooseDirectories = modePopup.indexOfSelectedItem == 1
-        panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+    /// 测试/内部切换方向：true 为发送文件，false 为接收目录。
+    func selectDirection(send: Bool) {
+        modePopup.selectItem(at: send ? 0 : 1)
+        modeChanged()
+    }
+
+    @objc func chooseLocal() {
+        let sendsFile = modePopup.indexOfSelectedItem == 0
+        let selected: URL?
+        if let localFilePicker {
+            selected = localFilePicker(sendsFile)
+        } else {
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = sendsFile
+            panel.canChooseDirectories = !sendsFile
+            panel.allowsMultipleSelection = false
+            selected = panel.runModal() == .OK ? panel.url : nil
+        }
+        guard let url = selected else { return }
         localField.stringValue = url.path
+        if sendsFile && url.isFileURL {
+            ZModemSendSourceStore.shared.pendingSendFile = url
+        }
     }
 
     @objc private func startTransfer() {
@@ -969,6 +987,9 @@ public final class MXZModemPanelController: MXLongTailPanelController {
             progressLabel.stringValue = "传输中…"
             setStatus("已启动 \(remoteField.stringValue) 对应的 ZModem 传输")
             runner?.start()
+            if case .send(let file) = direction {
+                ZModemSendSourceStore.shared.pendingSendFile = file
+            }
         } catch {
             setStatus("启动失败：\(error.localizedDescription)")
         }
@@ -1083,7 +1104,8 @@ private final class MXVNCFrameView: NSView {
         dirtyRect.fill()
         guard let image, let rect = imageRect() else { return }
         let nsImage = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
-        nsImage.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+        // 视图是翻转坐标系（左上原点），必须让 NSImage 遵循翻转，否则远端帧会上下颠倒、指针 y 坐标也对不上。
+        nsImage.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     }
 
     private func framePoint(for event: NSEvent) -> (Int, Int)? {

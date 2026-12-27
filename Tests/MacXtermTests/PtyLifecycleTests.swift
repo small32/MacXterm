@@ -77,4 +77,24 @@ final class PtyLifecycleTests: XCTestCase {
         session = nil
         await assertPTYEvent({ self.gone(pid) })
     }
+
+    /// 本地 PTY 的 ZModem 回写必须走原始字节通道：非法 UTF-8 序列不能被文本解码替换。
+    @MainActor
+    func testRawBinaryWritePreservesInvalidUTF8Bytes() async {
+        let session = PtySession()
+        var output = Data()
+        session.onOutput = { output.append($0) }
+        XCTAssertTrue(session.start(command: "/bin/sh"))
+        session.write("stty raw -echo; exec cat\n")
+        await assertPTYEvent({ !output.isEmpty })
+        try? await Task.sleep(for: .milliseconds(400))
+        let baseline = output.count
+        let payload = Data([0x00, 0xFF, 0xFE, 0x80, 0xC3, 0x28, 0x18, 0x0D, 0x09, 0x7F, 0x9F, 0x0A, 0x1A, 0x5A])
+        session.write(data: payload)
+        await assertPTYEvent({ output.count >= baseline + payload.count })
+        let echoed = output.count >= baseline + payload.count ? output.subdata(in: baseline..<(baseline + payload.count)) : Data()
+        XCTAssertEqual(echoed, payload)
+        session.terminate()
+    }
+
 }

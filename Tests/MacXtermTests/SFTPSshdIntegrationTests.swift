@@ -17,7 +17,7 @@ final class SFTPSshdIntegrationTests: XCTestCase {
         let clientKey: String
         let rsaKey: String
         let encryptedKey: String
-        /// bcrypt + aes128-ctr：纯 Swift 路径仅支持 aes256-ctr，此密钥继续覆盖系统 ssh 回退与 askpass。
+        /// bcrypt + chacha20-poly1305@openssh.com：纯 Swift 仅支持 AES CTR/CBC，此密钥继续覆盖系统 ssh 回退与 askpass。
         let legacyKey: String
         let passphrase = "macxterm-test-passphrase"
         var sftpRoot: String { root.appendingPathComponent("sftp").path }
@@ -37,7 +37,7 @@ final class SFTPSshdIntegrationTests: XCTestCase {
                 generator.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
                 var args = ["-q", "-N", (key == "encrypted" || key == "legacy") ? passphraseValue : "", "-f", path(key)]
                 args += (key == "rsa" || key == "host-rsa") ? ["-t", "rsa", "-b", "2048"] : ["-t", "ed25519"]
-                if key == "legacy" { args += ["-Z", "aes128-ctr"] }
+                if key == "legacy" { args += ["-Z", "chacha20-poly1305@openssh.com"] }
                 generator.arguments = args
                 try generator.run()
                 generator.waitUntilExit()
@@ -391,7 +391,7 @@ final class SFTPSshdIntegrationTests: XCTestCase {
     func testSFTPRejectsUnconfirmedHostKeyBeforeAuthentication() async throws {
         let fixture = try enabled()
         defer { fixture.stop() }
-        // 系统 ssh 回退路径：legacy bcrypt 私钥，用户拒绝主机密钥指纹。
+        // 系统 ssh 回退路径：legacy bcrypt（chacha20-poly1305@openssh.com）私钥，用户拒绝主机密钥指纹。
         let fallback = client(fixture, key: fixture.legacyKey, passphrase: fixture.passphrase)
         fallback.hostKeyConfirmation = { _ in false }
         do {
@@ -425,8 +425,9 @@ final class SFTPSshdIntegrationTests: XCTestCase {
         try await roundTrip(client, fixture: fixture, tag: "bcrypt")
     }
 
-    /// 纯 Swift 尚未实现的 bcrypt 加密算法（aes128-ctr）继续走系统 ssh 回退 + askpass socket。
-    func testSFTPLegacyBcryptCipherUsesSystemSSHAskpass() async throws {
+    /// 纯 Swift 尚未实现的 bcrypt 加密算法（chacha20-poly1305@openssh.com）继续走系统 ssh 回退 + askpass socket。
+    /// ssh-keygen -Z 可生成该 cipher；AES CTR/CBC 已由纯 Swift 支持，不再作为 legacy fixture。
+    func testSFTPLegacyChaChaPolyBcryptCipherUsesSystemSSHAskpass() async throws {
         let fixture = try enabled()
         defer { fixture.stop() }
         let method = SSHAuthMethod.privateKey(path: fixture.legacyKey, passphrase: fixture.passphrase)
@@ -474,8 +475,8 @@ final class SFTPSshdIntegrationTests: XCTestCase {
         }
     }
 
-    /// 系统 ssh 终端回退：仅 legacy bcrypt 加密算法仍需回退；PTY 中运行交互 shell 并核对回显与退出码。
-    func testSystemSSHSessionRunsShellWithLegacyBcrypt() async throws {
+    /// 系统 ssh 终端回退：仅 legacy chacha20-poly1305@openssh.com 的 bcrypt 加密算法仍需回退；PTY 中运行交互 shell 并核对回显与退出码。
+    func testSystemSSHSessionRunsShellWithLegacyChaChaPolyBcrypt() async throws {
         let fixture = try enabled()
         defer { fixture.stop() }
         let cases: [(String, String?, String)] = [

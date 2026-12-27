@@ -31,6 +31,11 @@ public final class SSHConnection {
 
     private let group: EventLoopGroup
     private var channel: Channel?
+    /// 当前 ssh-agent 认证的异步签名器；仅在调用方线程访问，供连接关闭/失败时取消悬挂签名。
+    private var agentSigner: SSHAgentSigner?
+
+    /// 测试用：当前连接绑定的 NIO event loop（用于验证签名等待期间事件循环仍可调度任务）。
+    var authEventLoopForTesting: EventLoop? { channel?.eventLoop }
 
     public init(config: SSHConfig) throws {
         guard config.isComplete else {
@@ -41,6 +46,8 @@ public final class SSHConnection {
     }
 
     deinit {
+        // 未显式 close() 就释放时也不能留下永不完成的签名 promise。
+        agentSigner?.cancelPending()
         try? group.syncShutdownGracefully()
     }
 
@@ -89,6 +96,9 @@ public final class SSHConnection {
             if case SSHError.timeout = error {
                 authPromise.fail(SSHError.timeout)
             }
+            // 认证失败/超时：立即失败仍在等待 agent 的签名请求，再关闭连接，二者都不阻塞调用方的事件循环。
+            agentSigner?.cancelPending()
+            agentSigner = nil
             let closeFuture: EventLoopFuture<Void> = connected.eventLoop.flatSubmit {
                 connected.close()
             }
@@ -105,6 +115,9 @@ public final class SSHConnection {
 
     /// 关闭连接。
     public func close() {
+        // 先取消待完成的 ssh-agent 签名：认证尚未完成时调用 close() 也必须让等待方立即失败。
+        agentSigner?.cancelPending()
+        agentSigner = nil
         if let channel {
             let future: EventLoopFuture<Void> = channel.eventLoop.flatSubmit {
                 channel.close()
@@ -159,10 +172,12 @@ public final class SSHConnection {
                 throw SSHError.authenticationFailed("未设置 SSH_AUTH_SOCK，无法使用 ssh-agent 认证")
             }
             let keys = try client.listKeys()
-            let offers = Self.agentAuthOffers(client: client, keys: keys)
+            let signer = SSHAgentSigner(client: client)
+            let offers = Self.agentAuthOffers(signer: signer, keys: keys)
             guard !offers.isEmpty else {
                 throw SSHError.authenticationFailed("ssh-agent 中没有可用于公钥认证的密钥")
             }
+            self.agentSigner = signer
             return SingleOfferAuthDelegate(config: config, offers: offers)
         case .custom:
             throw SSHError.unsupported("需由调用方提供认证方式（password 或 privateKey）")
@@ -180,9 +195,10 @@ public final class SSHConnection {
         }
     }
 
-    /// ssh-agent 公钥经同一自定义签名入口接入：NIOSSH 提供待签名的 userauth 原始载荷，
-    /// agent 按算法对应的 SIGN_REQUEST 标志完成哈希与签名并返回完整 SSH 签名 blob。
-    static func agentAuthOffers(client: SSHAgentClient, keys: [SSHAgentClient.AgentKey]) -> [NIOSSHUserAuthenticationOffer.Offer] {
+    /// ssh-agent 公钥经 vendored NIOSSH 的异步自定义签名入口接入：NIOSSH 提供待签名的 userauth 原始载荷，
+    /// agent 按算法对应的 SIGN_REQUEST 标志完成哈希与签名并返回完整 SSH 签名 blob。签名由 `signer`
+    /// 在专用后台串行队列执行，通过 EventLoopPromise 异步回传，期间 event loop 保持可调度。
+    static func agentAuthOffers(signer: SSHAgentSigner, keys: [SSHAgentClient.AgentKey]) -> [NIOSSHUserAuthenticationOffer.Offer] {
         var offers: [NIOSSHUserAuthenticationOffer.Offer] = []
         for key in keys {
             let algorithms: [String]
@@ -197,13 +213,17 @@ public final class SSHConnection {
             }
             for algorithm in algorithms {
                 let blob = key.blob
-                let privateKey = NIOSSHPrivateKey(publicKeyBlob: blob, algorithm: algorithm) { payload in
-                    try client.sign(blob: blob, data: payload, algorithm: algorithm)
+                let privateKey = NIOSSHPrivateKey(publicKeyBlob: blob, algorithm: algorithm) { payload, promise in
+                    signer.sign(blob: blob, data: payload, algorithm: algorithm, promise: promise)
                 }
                 offers.append(.privateKey(.init(privateKey: privateKey)))
             }
         }
         return offers
+    }
+
+    static func agentAuthOffers(client: SSHAgentClient, keys: [SSHAgentClient.AgentKey]) -> [NIOSSHUserAuthenticationOffer.Offer] {
+        agentAuthOffers(signer: SSHAgentSigner(client: client), keys: keys)
     }
 }
 

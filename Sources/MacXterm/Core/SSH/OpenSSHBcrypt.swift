@@ -4,9 +4,46 @@ import CommonCrypto
 
 /// OpenSSH bcrypt 加密私钥所需的底层原语。
 /// `bcryptPBKDF` 按 OpenBSD `bcrypt_pbkdf(3)` 参考算法实现（SHA-512 + EksBlowfish）；
-/// `aes256CTR` 用 CommonCrypto 的 AES-ECB 单块加密手工构造大端计数器密钥流。
+/// `aesCTR` 覆盖 AES-128/192/256-CTR（用 CommonCrypto 的 AES-ECB 单块加密手工构造大端计数器密钥流），
+/// `aesCBCPKCS7Decrypt` 覆盖 AES-128/192/256-CBC 并严格校验 PKCS#7 填充。
 /// 不依赖第三方包，也不写临时文件；中间密钥材料仅存在于内存。
 enum OpenSSHBcrypt {
+    /// 纯 Swift 支持解密的 bcrypt 私钥 cipher：`key || iv` 均由 bcrypt_pbkdf 派生。
+    enum Cipher: String, CaseIterable, Sendable {
+        case aes128ctr = "aes128-ctr"
+        case aes192ctr = "aes192-ctr"
+        case aes256ctr = "aes256-ctr"
+        case aes128cbc = "aes128-cbc"
+        case aes192cbc = "aes192-cbc"
+        case aes256cbc = "aes256-cbc"
+
+        init?(name: String) {
+            self.init(rawValue: name)
+        }
+
+        var keyLength: Int {
+            switch self {
+            case .aes128ctr, .aes128cbc: return 16
+            case .aes192ctr, .aes192cbc: return 24
+            case .aes256ctr, .aes256cbc: return 32
+            }
+        }
+
+        var ivLength: Int { 16 }
+
+        var usesCBC: Bool {
+            switch self {
+            case .aes128cbc, .aes192cbc, .aes256cbc: return true
+            case .aes128ctr, .aes192ctr, .aes256ctr: return false
+            }
+        }
+
+        /// bcrypt_pbkdf 的输出长度：`key || iv`。
+        var derivedKeyLength: Int { keyLength + ivLength }
+
+        static let supportedNames = allCases.map(\.rawValue).joined(separator: "、")
+    }
+
     // MARK: - bcrypt_pbkdf
 
     /// 从口令与盐派生密钥（OpenBSD bcrypt_pbkdf；输出按 stride 非线性交错）。
@@ -56,21 +93,34 @@ enum OpenSSHBcrypt {
         return key
     }
 
-    /// 派生 `key || iv`（AES-256-CTR 为 48 字节）并解出 openssh-key-v1 私钥段。
-    static func decryptPrivateKeyBlock(ciphertext: Data, passphrase: String, salt: Data, rounds: Int, keyLength: Int = 48) throws -> Data {
-        let derived = try bcryptPBKDF(passphrase: Array(passphrase.utf8), salt: Array(salt), rounds: rounds, keyLength: keyLength)
-        let key = Data(derived[0..<32])
-        let iv = Data(derived[32..<48])
-        return try aes256CTR(key: key, iv: iv, data: ciphertext)
+    /// 按指定 cipher 派生 `key || iv`（长度为 `cipher.derivedKeyLength`）并解出 openssh-key-v1 私钥段。
+    /// CTR 直接异或密钥流；CBC 解密后若尾部为合法 PKCS#7 填充则校验并剥离，否则保留 OpenSSH 自身的
+    /// 尾部填充原样交给 `OpenSSHKey` 的 checkint/字段解析（填充按格式忽略）。
+    static func decryptPrivateKeyBlock(ciphertext: Data, passphrase: String, salt: Data, rounds: Int,
+                                       cipher: Cipher) throws -> Data {
+        let derived = try bcryptPBKDF(passphrase: Array(passphrase.utf8), salt: Array(salt), rounds: rounds,
+                                      keyLength: cipher.derivedKeyLength)
+        let key = Data(derived[0..<cipher.keyLength])
+        let iv = Data(derived[cipher.keyLength..<cipher.derivedKeyLength])
+        if cipher.usesCBC {
+            let raw = try aesCBCDecryptRaw(key: key, iv: iv, data: ciphertext)
+            // 实测 OpenSSH 10.5p1 的 ssh-keygen 生成的 aes*-cbc 私钥尾部为 OpenSSH 填充（如 01 02 … 08），
+            // 并不是 PKCS#7；严格只接受 PKCS#7 会拒绝真实密钥。合法 PKCS#7 仍被校验并去除，其他尾部
+            // 由 parsePrivateBlock 的 checkint 校验口令后按 OpenSSH 规则忽略，错误口令依旧明确报错。
+            return pkcs7Unpadded(raw) ?? raw
+        }
+        return try aesCTR(key: key, iv: iv, data: ciphertext)
     }
 
-    // MARK: - AES-256-CTR
+    // MARK: - AES-CTR / AES-CBC
 
-    /// AES-256-CTR（OpenSSL `EVP_aes_256_ctr` 语义：128 位大端计数器，每块递增 1）。
-    static func aes256CTR(key: Data, iv: Data, data: Data) throws -> Data {
-        guard key.count == 32, iv.count == 16 else {
-            throw SSHError.keyLoadFailed("AES-256-CTR 参数无效：key 需 32 字节、iv 需 16 字节")
+    /// AES-CTR（AES-128/192/256 由 key 长度决定；OpenSSL `EVP_aes_*_ctr` 语义：
+    /// 128 位大端计数器，每块递增 1，计数器溢出回绕）。
+    static func aesCTR(key: Data, iv: Data, data: Data) throws -> Data {
+        guard [16, 24, 32].contains(key.count), iv.count == 16 else {
+            throw SSHError.keyLoadFailed("AES-CTR 参数无效：key 需 16/24/32 字节、iv 需 16 字节")
         }
+        if data.isEmpty { return Data() }
         let input = [UInt8](data)
         var counter = [UInt8](iv)
         var output = [UInt8]()
@@ -90,7 +140,7 @@ enum OpenSSHBcrypt {
                 }
             }
             guard status == kCCSuccess, moved == 16 else {
-                throw SSHError.keyLoadFailed("AES-256-CTR 密钥流生成失败（状态码 \(status)）")
+                throw SSHError.keyLoadFailed("AES-CTR 密钥流生成失败（状态码 \(status)）")
             }
             let chunk = min(16, input.count - offset)
             for i in 0..<chunk {
@@ -108,6 +158,69 @@ enum OpenSSHBcrypt {
             }
         }
         return Data(output)
+    }
+
+    /// AES-256-CTR 兼容入口（保留原有参数校验文案与行为）。
+    static func aes256CTR(key: Data, iv: Data, data: Data) throws -> Data {
+        guard key.count == 32, iv.count == 16 else {
+            throw SSHError.keyLoadFailed("AES-256-CTR 参数无效：key 需 32 字节、iv 需 16 字节")
+        }
+        return try aesCTR(key: key, iv: iv, data: data)
+    }
+
+    /// AES-CBC 解密并严格校验/去除 PKCS#7 填充（合法填充为 1...16 个相同字节）。
+    /// 不接受任何非法填充：填充长度必须为 1...16、不超过明文长度且所有填充字节一致；否则抛 keyLoadFailed。
+    /// 注意：真实 OpenSSH 私钥的 CBC 尾部填充通常不是 PKCS#7，`decryptPrivateKeyBlock` 对那种情况走兼容路径。
+    static func aesCBCPKCS7Decrypt(key: Data, iv: Data, data: Data) throws -> Data {
+        let raw = try aesCBCDecryptRaw(key: key, iv: iv, data: data)
+        guard let plain = pkcs7Unpadded(raw) else {
+            // 错误口令经 CBC 解密后通常会得到非法 PKCS#7 填充；此文案明确归因于口令且不触发系统回退。
+            throw SSHError.keyLoadFailed("私钥口令错误：PKCS#7 填充无效（口令不正确或私钥已损坏）")
+        }
+        return plain
+    }
+
+    /// AES-CBC 原始块解密（不解释尾部填充）。
+    private static func aesCBCDecryptRaw(key: Data, iv: Data, data: Data) throws -> Data {
+        let blockSize = 16
+        guard [16, 24, 32].contains(key.count), iv.count == 16 else {
+            throw SSHError.keyLoadFailed("AES-CBC 参数无效：key 需 16/24/32 字节、iv 需 16 字节")
+        }
+        // CBC 密文必须非空且为整块。
+        guard !data.isEmpty, data.count % blockSize == 0 else {
+            throw SSHError.keyLoadFailed("AES-CBC 解密失败：密文长度无效")
+        }
+        var output = [UInt8](repeating: 0, count: data.count + blockSize)
+        var moved = 0
+        let status = data.withUnsafeBytes { inputBuffer in
+            iv.withUnsafeBytes { ivBuffer in
+                key.withUnsafeBytes { keyBuffer in
+                    output.withUnsafeMutableBytes { outBuffer in
+                        CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), CCOptions(0),
+                                keyBuffer.baseAddress, key.count, ivBuffer.baseAddress,
+                                inputBuffer.baseAddress, data.count,
+                                outBuffer.baseAddress, outBuffer.count, &moved)
+                    }
+                }
+            }
+        }
+        guard status == kCCSuccess, moved == data.count else {
+            throw SSHError.keyLoadFailed("AES-CBC 解密失败（状态码 \(status)）")
+        }
+        return Data(output[0..<moved])
+    }
+
+    /// 严格校验 PKCS#7 并返回去填充后的明文；填充非法返回 nil。
+    private static func pkcs7Unpadded(_ raw: Data) -> Data? {
+        let blockSize = 16
+        guard !raw.isEmpty else { return nil }
+        let bytes = [UInt8](raw)
+        let paddingLength = Int(bytes[bytes.count - 1])
+        guard paddingLength >= 1, paddingLength <= blockSize, paddingLength <= bytes.count else { return nil }
+        for index in (bytes.count - paddingLength)..<bytes.count where bytes[index] != UInt8(paddingLength) {
+            return nil
+        }
+        return Data(bytes[0..<(bytes.count - paddingLength)])
     }
 }
 

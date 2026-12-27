@@ -136,4 +136,12 @@ public final class TabManager {
     public func write(_ text: String, to paneIDs: Set<UUID>) -> Set<UUID> {
         paneIDs.filter { write(text, to: $0) }
     }
+
+    /// 原样写入字节（ZModem 二进制协议、转义序列或已编码文本）；返回是否提交到运行中的 PTY。
+    @discardableResult
+    public func write(data: Data, to paneID: UUID) -> Bool {
+        guard let session = sessions[paneID], session.isRunning else { return false }
+        session.write(data: data)
+        return true
+    }
 }

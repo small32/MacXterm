@@ -246,15 +246,24 @@ final class VNCZlibInflateStream {
             initialized = false
         }
         stream = z_stream()
+        finished = false
         let windowBits: Int32 = rawDeflate ? -MAX_WBITS : MAX_WBITS
         let status = inflateInit2_(&stream, windowBits, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
         guard status == Z_OK else { throw DesktopError.invalidFrame }
         initialized = true
+    }
+
+    private func invalidate() {
+        if initialized {
+            inflateEnd(&stream)
+            initialized = false
+        }
+        stream = z_stream()
         finished = false
     }
 
     func inflate(_ input: [UInt8], maxOutput: Int) throws -> [UInt8] {
-        guard initialized else { throw DesktopError.invalidState }
+        guard initialized, !finished else { throw DesktopError.invalidState }
         guard !input.isEmpty else { return [] }
         guard maxOutput >= 0 else { throw DesktopError.invalidFrame }
         let chunkSize = 65536
@@ -262,37 +271,49 @@ final class VNCZlibInflateStream {
         defer { outPtr.deallocate() }
         var output: [UInt8] = []
         output.reserveCapacity(min(maxOutput, chunkSize))
-        var total = 0
-
-        try input.withUnsafeBufferPointer { inputBuffer in
-            guard let base = inputBuffer.baseAddress else { return }
-            stream.next_in = UnsafeMutablePointer(mutating: base)
-            stream.avail_in = uInt(input.count)
-            while true {
-                stream.next_out = outPtr
-                stream.avail_out = uInt(chunkSize)
-                let status = zlib.inflate(&stream, Z_NO_FLUSH)
-                let produced = chunkSize - Int(stream.avail_out)
-                if status != Z_OK && status != Z_STREAM_END && status != Z_BUF_ERROR {
-                    throw DesktopError.invalidFrame
+        do {
+            var reachedEnd = false
+            try input.withUnsafeBufferPointer { inputBuffer in
+                guard let base = inputBuffer.baseAddress else { return }
+                stream.next_in = UnsafeMutablePointer(mutating: base)
+                stream.avail_in = uInt(input.count)
+                while true {
+                    stream.next_out = outPtr
+                    stream.avail_out = uInt(chunkSize)
+                    let status = zlib.inflate(&stream, Z_NO_FLUSH)
+                    let produced = chunkSize - Int(stream.avail_out)
+                    if produced > 0 {
+                        guard produced <= maxOutput - output.count else { throw DesktopError.invalidFrame }
+                        output.append(contentsOf: UnsafeBufferPointer(start: outPtr, count: produced))
+                    }
+                    switch status {
+                    case Z_STREAM_END:
+                        reachedEnd = true
+                        return
+                    case Z_OK:
+                        if produced == 0 && stream.avail_in > 0 { throw DesktopError.invalidFrame }
+                        if stream.avail_in == 0 && stream.avail_out > 0 { return }
+                    case Z_BUF_ERROR:
+                        if produced == 0 {
+                            if stream.avail_in == 0 { return }
+                            throw DesktopError.invalidFrame
+                        }
+                        if stream.avail_in == 0 && stream.avail_out > 0 { return }
+                    default:
+                        throw DesktopError.invalidFrame
+                    }
                 }
-                if produced > 0 {
-                    total += produced
-                    guard total <= maxOutput else { throw DesktopError.invalidFrame }
-                    output.append(contentsOf: UnsafeBufferPointer(start: outPtr, count: produced))
-                }
-                if status == Z_STREAM_END {
-                    finished = true
-                    break
-                }
-                if produced == 0 {
-                    if stream.avail_in > 0 { throw DesktopError.invalidFrame }
-                    break
-                }
-                if stream.avail_in == 0 && stream.avail_out > 0 { break }
             }
+            stream.next_in = nil
+            stream.avail_in = 0
+            stream.next_out = nil
+            stream.avail_out = 0
+            finished = reachedEnd
+            return output
+        } catch {
+            invalidate()
+            throw error
         }
-        return output
     }
 }
 
@@ -305,39 +326,74 @@ func vncLooksLikeZlibHeader(_ bytes: [UInt8]) -> Bool {
     return (cmf * 256 + flg) % 31 == 0
 }
 
+/// 可跨矩形延续的单条 DEFLATE 流；优先延续现有流，仅在无流、正常结束或带头回退成功时采用新流。
+final class VNCPersistentZlibStream {
+    private var inflater: VNCZlibInflateStream?
+
+    func reset() {
+        inflater = nil
+    }
+
+    func inflate(_ input: [UInt8], maxOutput: Int) throws -> [UInt8] {
+        let hasHeader = vncLooksLikeZlibHeader(input)
+        if let active = inflater, !active.finished {
+            do {
+                return try active.inflate(input, maxOutput: maxOutput)
+            } catch {
+                inflater = nil
+                guard hasHeader else { throw error }
+            }
+        } else {
+            inflater = nil
+        }
+        let candidate = VNCZlibInflateStream()
+        try candidate.reset(rawDeflate: !hasHeader)
+        let output = try candidate.inflate(input, maxOutput: maxOutput)
+        inflater = candidate
+        return output
+    }
+}
+
 /// Tight 每条连接最多四条持久 zlib 流（0…3），由压缩控制字节选择与重置。
 final class VNCTightStreamState {
-    private var streams: [VNCZlibInflateStream?] = [nil, nil, nil, nil]
+    private let streams: [VNCPersistentZlibStream] = (0..<4).map { _ in VNCPersistentZlibStream() }
 
     func reset(_ index: Int) {
         guard streams.indices.contains(index) else { return }
-        streams[index] = nil
+        streams[index].reset()
     }
 
     func inflate(streamID: Int, input: [UInt8], maxOutput: Int) throws -> [UInt8] {
         guard streams.indices.contains(streamID) else { throw DesktopError.unsupportedEncoding }
-        let hasHeader = vncLooksLikeZlibHeader(input)
-        if streams[streamID] == nil || hasHeader || streams[streamID]!.finished {
-            let inflater = VNCZlibInflateStream()
-            try inflater.reset(rawDeflate: !hasHeader)
-            streams[streamID] = inflater
-        }
-        return try streams[streamID]!.inflate(input, maxOutput: maxOutput)
+        return try streams[streamID].inflate(input, maxOutput: maxOutput)
     }
 }
 
 /// 纯解码层：输入 RFB 矩形负载，输出/更新 RGBA 帧缓冲。不持有网络状态，便于独立测试。
 final class VNCEncodingDecoder {
+    static let defaultMaxJPEGSourcePixels = 24_000_000
+    static let defaultMaxJPEGSourceEdge = 8192
+    static let defaultMaxJPEGSourceToTargetRatio = 8
+
     let width: Int
     let height: Int
     let format: VNCPixelFormat
-    private var zrleStream: VNCZlibInflateStream?
+    let maxJPEGSourcePixels: Int
+    let maxJPEGSourceEdge: Int
+    let maxJPEGSourceToTargetRatio: Int
+    private let zrleStream = VNCPersistentZlibStream()
     private let tightState = VNCTightStreamState()
 
-    init(width: Int, height: Int, format: VNCPixelFormat = .negotiated) {
+    init(width: Int, height: Int, format: VNCPixelFormat = .negotiated,
+         maxJPEGSourcePixels: Int = VNCEncodingDecoder.defaultMaxJPEGSourcePixels,
+         maxJPEGSourceEdge: Int = VNCEncodingDecoder.defaultMaxJPEGSourceEdge,
+         maxJPEGSourceToTargetRatio: Int = VNCEncodingDecoder.defaultMaxJPEGSourceToTargetRatio) {
         self.width = width
         self.height = height
         self.format = format
+        self.maxJPEGSourcePixels = maxJPEGSourcePixels
+        self.maxJPEGSourceEdge = maxJPEGSourceEdge
+        self.maxJPEGSourceToTargetRatio = maxJPEGSourceToTargetRatio
     }
 
     func decodeRectangle(x: Int, y: Int, width w: Int, height h: Int, encoding: Int32,
@@ -546,13 +602,7 @@ final class VNCEncodingDecoder {
         let tileRows = (h + 63) / 64
         let maxOutput = 4 * w * h + 385 * tileColumns * tileRows + 16
 
-        let hasHeader = vncLooksLikeZlibHeader(compressed)
-        if zrleStream == nil || hasHeader || zrleStream!.finished {
-            let inflater = VNCZlibInflateStream()
-            try inflater.reset(rawDeflate: !hasHeader)
-            zrleStream = inflater
-        }
-        let decompressed = try zrleStream!.inflate(compressed, maxOutput: maxOutput)
+        let decompressed = try zrleStream.inflate(compressed, maxOutput: maxOutput)
         var tiles = VNCByteReader(bytes: decompressed)
 
         var tileY = 0
@@ -708,7 +758,31 @@ final class VNCEncodingDecoder {
 
     private func decodeTightJPEG(_ jpeg: [UInt8], w: Int, h: Int) throws -> [UInt8] {
         guard !jpeg.isEmpty, let source = CGImageSourceCreateWithData(Data(jpeg) as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let pixelWidth = properties[kCGImagePropertyPixelWidth] as? NSNumber,
+              let pixelHeight = properties[kCGImagePropertyPixelHeight] as? NSNumber else {
+            throw DesktopError.invalidFrame
+        }
+        let rawWidth = pixelWidth.int64Value
+        let rawHeight = pixelHeight.int64Value
+        guard rawWidth > 0, rawHeight > 0 else { throw DesktopError.invalidFrame }
+        let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        // EXIF 5…8 交换显示宽高，边界按显示方向判断。
+        let swapsDimensions = (5...8).contains(orientation)
+        let sourceWidth = swapsDimensions ? rawHeight : rawWidth
+        let sourceHeight = swapsDimensions ? rawWidth : rawHeight
+        let maxPixels = Int64(maxJPEGSourcePixels)
+        let maxEdge = Int64(maxJPEGSourceEdge)
+        let ratio = Int64(maxJPEGSourceToTargetRatio)
+        guard maxPixels > 0, maxEdge > 0, ratio > 0,
+              sourceWidth <= maxEdge, sourceHeight <= maxEdge,
+              sourceWidth <= maxPixels / sourceHeight,
+              sourceWidth <= Int64(w) * ratio, sourceHeight <= Int64(h) * ratio else {
+            throw DesktopError.invalidFrame
+        }
+        guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil), image.width > 0, image.height > 0,
+              Int64(image.width) <= maxEdge, Int64(image.height) <= maxEdge,
+              Int64(image.width) <= maxPixels / Int64(image.height) else {
             throw DesktopError.invalidFrame
         }
         var pixels = [UInt8](repeating: 255, count: w * h * 4)

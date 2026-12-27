@@ -70,10 +70,11 @@ public enum SystemSSHSupport {
     // MARK: - 认证路径判定
 
     /// 返回需要系统 SSH 的认证方案；返回 nil 表示继续走纯 Swift NIOSSH 路径。
-    /// 纯 Swift 路径现已覆盖：密码、明文/口令 bcrypt（aes256-ctr）的 Ed25519/ECDSA/RSA 私钥、ssh-agent。
-    /// 仅当 bcrypt 私钥使用了尚未实现的加密算法（如 aes256-cbc、chacha20-poly1305）且提供了口令时，
-    /// 仍返回 `.encryptedPrivateKey` 交由系统 ssh 的 askpass 处理；口令错误/缺失等其他错误不在这里改写，
-    /// 调用方回到 NIOSSH 路径后会原样抛出。
+    /// 纯 Swift 路径现已覆盖：密码、明文/口令 bcrypt 的 Ed25519/ECDSA/RSA 私钥
+    /// （aes128-ctr、aes192-ctr、aes256-ctr、aes128-cbc、aes192-cbc、aes256-cbc）、ssh-agent。
+    /// 仅当 bcrypt 私钥使用了尚未实现的加密算法（如 chacha20-poly1305@openssh.com、aes*-gcm@openssh.com）
+    /// 且提供了口令时，仍返回 `.encryptedPrivateKey` 交由系统 ssh 的 askpass 处理；口令错误/缺失等其他错误
+    /// 不在这里改写，调用方回到 NIOSSH 路径后会原样抛出。
     public static func systemSSHAuthentication(for authMethod: SSHAuthMethod) -> SystemSSHAuthPlan? {
         switch authMethod {
         case .sshAgent:

@@ -69,10 +69,81 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
     private var remoteConnections: [UUID: Any] = [:]
     private var rdpClients: [String: RDPClient] = [:]
     private var reconnectControllers: [UUID: MXSSHReconnectController] = [:]
+    private var zModemWatchdog = ZModemTransportWatchdog()
+    private var zModemLifecycleTimer: DispatchSourceTimer?
+    private let zModemLifecycleInterval: TimeInterval = 0.05
+
+    private func zModemView(for pane: UUID) -> MXTerminalView? {
+        splitView.subviews.compactMap { $0 as? MXTerminalView }
+            .first(where: { $0.paneID == pane })
+    }
 
     private func cancelZModem(on pane: UUID) {
-        splitView.subviews.compactMap { $0 as? MXTerminalView }
-            .first(where: { $0.paneID == pane })?.cancelZModemTransfer()
+        zModemView(for: pane)?.cancelZModemTransfer()
+    }
+
+    /// SSH 退出/断线时给队列里的尾包与本地引擎一个短暂排空期；自然完成则不会被取消。
+    private func handleZModemTransportLoss(on pane: UUID, reason: String) {
+        zModemView(for: pane)?.handleZModemTransportLoss(reason: reason)
+    }
+
+    /// splitView 创建终端视图后立即注入共享发送来源；接收方向仍由各自配置决定。
+    private func configureZModemViews() {
+        for case let view as MXTerminalView in splitView.subviews {
+            view.zModemConfiguration.pendingSendFile = { ZModemSendSourceStore.shared.pendingSendFile }
+        }
+    }
+
+    private func startZModemLifecycleMonitor() {
+        guard zModemLifecycleTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + zModemLifecycleInterval,
+                       repeating: zModemLifecycleInterval,
+                       leeway: .milliseconds(10))
+        timer.setEventHandler { [weak self] in self?.checkZModemPaneLifecycle() }
+        zModemLifecycleTimer = timer
+        timer.resume()
+    }
+
+    private func stopZModemLifecycleMonitor() {
+        zModemLifecycleTimer?.cancel()
+        zModemLifecycleTimer = nil
+        zModemWatchdog.reset()
+    }
+
+    private func zModemSnapshot(for pane: UUID) -> ZModemPaneSnapshot {
+        guard tabManager.tabs.contains(where: { $0.layout.paneIDs.contains(pane) }) else {
+            return ZModemPaneSnapshot(isOpen: false, isLocalProcess: false, processIdentifier: nil)
+        }
+        // SSH 面板由 reconnectControllers 管理，没有 PtySession；其余活动面板按本地 PTY 观察。
+        let isLocal = reconnectControllers[pane] == nil
+        return ZModemPaneSnapshot(isOpen: true, isLocalProcess: isLocal,
+                                  processIdentifier: isLocal ? tabManager.processIdentifier(for: pane) : nil)
+    }
+
+    private func checkZModemPaneLifecycle() {
+        let activeViews = splitView.subviews.compactMap { $0 as? MXTerminalView }
+            .filter { $0.isZModemTransferActive }
+        if activeViews.isEmpty {
+            stopZModemLifecycleMonitor()
+            return
+        }
+        let activePanes = Set(activeViews.map(\.paneID))
+        for view in activeViews {
+            let event = zModemWatchdog.observe(pane: view.paneID, snapshot: zModemSnapshot(for: view.paneID))
+            switch event {
+            case .paneClosed:
+                view.handleZModemTransportLoss(reason: "终端已关闭", grace: 0)
+            case .localProcessExited:
+                view.handleZModemTransportLoss(reason: "终端进程已退出", grace: 0)
+            case nil:
+                break
+            }
+        }
+        // 已不活动的 pane 不再保留 pid，避免后续同 id 复用误判。
+        for pane in zModemWatchdog.knownPanes where !activePanes.contains(pane) {
+            zModemWatchdog.forget(pane)
+        }
     }
 
     private func cleanupPane(_ pane: UUID) {
@@ -81,6 +152,7 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
         remoteResize.removeValue(forKey: pane)
         remoteConnections.removeValue(forKey: pane)
         reconnectControllers.removeValue(forKey: pane)?.stop()
+        zModemWatchdog.forget(pane)
         if let key = tabManager.tabs.first(where: { $0.layout.paneIDs.contains(pane) })?.sessionPath?.key {
             rdpClients.removeValue(forKey: key)?.stop()
         }
@@ -120,7 +192,10 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
         root.layoutSubtreeIfNeeded()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
-    deinit { NotificationCenter.default.removeObserver(self) }
+    deinit {
+        zModemLifecycleTimer?.cancel()
+        NotificationCenter.default.removeObserver(self)
+    }
 
     public static func defaultStoreURL() -> URL {
         if let override = ProcessInfo.processInfo.environment["MACXTERM_HOME"], !override.isEmpty {
@@ -242,7 +317,8 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
         splitView.onInput = { [weak self] pane, data in
             guard let self else { return }
             if let handler = self.remoteInput[pane] { handler(data) }
-            else { self.tabManager.write(String(decoding: data, as: UTF8.self), to: pane) }
+            // 本地 PTY 直接写原始字节：键盘输入是 UTF-8，ZModem 回写则是任意二进制，经 String 解码会被替换字符破坏。
+            else { self.tabManager.write(data: data, to: pane) }
         }
         splitView.onResize = { [weak self] pane, cols, rows in
             guard let self else { return }
@@ -317,6 +393,7 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
         tabManager.selectTab(id)
         if let tab = tabManager.tabs.first(where: { $0.id == id }) {
             splitView.render(layout: tab.layout)
+            configureZModemViews()
             splitView.focus(paneID: tab.activePaneID)
             root.statusBar.statusText = tab.sessionPath?.display ?? "本地终端"
         }
@@ -364,10 +441,16 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
             onOutput: { [weak self] data in
                 DispatchQueue.main.async { self?.splitView.feed(paneID: pane, data: data) }
             },
+            onExit: { [weak self] _ in
+                guard let self else { return }
+                self.handleZModemTransportLoss(on: pane, reason: "SSH 会话已退出")
+            },
             onStateChange: { [weak self] state in
                 DispatchQueue.main.async {
                     guard let self, self.reconnectControllers[pane] != nil else { return }
-                    if state != .connected { self.cancelZModem(on: pane) }
+                    if state != .connected {
+                        self.handleZModemTransportLoss(on: pane, reason: "SSH 连接已断开")
+                    }
                     self.root.statusBar.statusText = "\(session.displayAddr) · \(self.describe(state))"
                 }
             }
@@ -460,6 +543,8 @@ extension MXMainWindowController {
         guard !showingHome, let tab = tabManager.activeTab else { return }
         guard let pane = tabManager.split(tab.activePaneID, axis: axis) else { return }
         splitView.render(layout: tab.layout)
+        // 新分屏窗格同样要继承 ZModem 面板最近选定的发送文件，而不是等切换标签时才注入。
+        configureZModemViews()
         splitView.focus(paneID: pane)
     }
     @objc func splitVertically() { splitPane(axis: .vertical) }
@@ -490,6 +575,11 @@ extension MXMainWindowController {
               splitView.subviews.contains(where: { $0 === view }),
               let text = view.zModemStatusText else { return }
         root.statusBar.statusText = text
+        if view.isZModemTransferActive {
+            startZModemLifecycleMonitor()
+        } else if !splitView.subviews.contains(where: { ($0 as? MXTerminalView)?.isZModemTransferActive == true }) {
+            stopZModemLifecycleMonitor()
+        }
     }
     @objc func toggleTheme() {
         themeMode = themeMode == .dark ? .light : .dark
