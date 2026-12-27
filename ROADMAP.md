@@ -49,7 +49,7 @@
 
 **验收**：编译通过；单元测试通过；`SSHSession` 接口可被 UI 直接调用（启动/输入/输出/退出四回调）。
 
-**状态：已完成**（`ssh-nio-ssh` 0.15.5）。实现要点与遗留：见 `HANDOFF.md` 第 5 节。
+**状态：已完成**（`ssh-nio-ssh` 0.15.5，本地副本 `Vendor/swift-nio-ssh` 仅新增自定义公钥签名入口；纯 Swift 已支持密码、Ed25519/ECDSA/RSA 明文、bcrypt aes256-ctr 加密私钥与 ssh-agent，其他 bcrypt 加密算法回退系统 ssh）。实现要点与遗留：见 `HANDOFF.md` 第 5 节。
 
 ---
 
@@ -133,7 +133,7 @@
 
 **验收**：VNC 可连接显示；RDP 方案有明确结论（自研/接库/暂缓），不谎称完成。
 
-**结果**：91/128 书签接入 `DesktopEndpoint`。VNC 支持 RFB 3.8 Raw 的整帧和增量、RGBA/CGImage 与键鼠消息；默认 TLS-first + 服务器证书验证 + VNC 口令认证（仅 ASCII 1–8 字节）。指定的独立根证书或系统信任二选一，不做明文降级。兼容要求采用外部 TLS 代理或隧道；标准无 TLS 的 None 仍仅可通过显式 `allowUnencryptedNone` 用于本地试验。独立复验（`/tmp/vnc-interop-WeQrpj/reverify.log`，临时材料）：钉扎根证书的 TLS 1.2 握手、VNC 口令认证（响应与独立 DES oracle 一致）、ServerInit、SetPixelFormat、SetEncodings、FramebufferUpdateRequest 与 2×2 首帧像素逐字节通过；不受信证书、错误钉扎、主机名不符、TLS 1.1 服务器、明文 TCP 和仅 None 的服务器均被拒绝，且失败路径不读取口令。复验期间发现并修复了两处回归：口令响应曾先读 SecurityResult 后才写出、None 成功后曾多写孤立字节；另有 CCCrypt 密钥参数传址错误导致 DES 输出偏差，均已修复并重新验证。RDP 以独立 FreeRDP 3 客户端进程接入（参数 /sec:nla、默认 /cert:deny、/from-stdin:force，密码经 stdin），不内嵌或重写协议栈；已用临时解包的 FreeRDP 3.35.0 验证实际回环连接尝试、传输失败报告与主动停止，用户提供的真实 Windows 主机 NLA 认证已在诊断用临时证书接受下验证通过，但未做图形桌面显示验收。默认使用严格校验。`rdp <完整会话路径>` 已接入原生 `NSAlert`：先做 X.224 协商，再用 TLS 获取证书；证书未通过检查时，显示目标、证书名称、SHA-256 指纹与风险，默认取消。仅明确选择“跳过并记住”后，才按主机和端口保存例外并使用 `/cert:ignore`。取消不读取密码。真实 Windows 主机已按此流程验证：证书探测、弹窗确认、NLA 认证与图形桌面显示全部通过。`scripts/bundle-app.py` 将 FreeRDP 及其依赖打包进 `MacXterm.app`（`@loader_path` + ad-hoc 签名），应用优先使用内置客户端，无需用户另行安装 FreeRDP。主界面已通过 `openSession` 发起 RDP 并接入 `RDPCertificateAlert`，VNC 经 `MXLongTailActions.showVNC` 接入图形显示（Raw 编码 + 点击/常用键）。
+**结果**：91/128 书签接入 `DesktopEndpoint`。VNC 支持 RFB 3.8 帧更新（编码协商顺序 Tight(7)、ZRLE(16)、Hextile(5)、CopyRect(1)、Raw(0)，均可解码；Tight 支持 Basic/Fill/JPEG/Palette/Gradient，不支持 Tight PNG 并明确报错）、RGBA/CGImage、键鼠消息与滚轮（按钮 4/5/6/7，含水平滚轮）；仅保证 32bpp depth24 true-color；高级编码由独立解码测试与本机回环 RFB 夹具验证，未对接真实 VNC 服务器；默认 TLS-first + 服务器证书验证 + VNC 口令认证（仅 ASCII 1–8 字节）。指定的独立根证书或系统信任二选一，不做明文降级。兼容要求采用外部 TLS 代理或隧道；标准无 TLS 的 None 仍仅可通过显式 `allowUnencryptedNone` 用于本地试验。独立复验（`/tmp/vnc-interop-WeQrpj/reverify.log`，临时材料）：钉扎根证书的 TLS 1.2 握手、VNC 口令认证（响应与独立 DES oracle 一致）、ServerInit、SetPixelFormat、SetEncodings、FramebufferUpdateRequest 与 2×2 首帧像素逐字节通过；不受信证书、错误钉扎、主机名不符、TLS 1.1 服务器、明文 TCP 和仅 None 的服务器均被拒绝，且失败路径不读取口令。复验期间发现并修复了两处回归：口令响应曾先读 SecurityResult 后才写出、None 成功后曾多写孤立字节；另有 CCCrypt 密钥参数传址错误导致 DES 输出偏差，均已修复并重新验证。RDP 以独立 FreeRDP 3 客户端进程接入（参数 /sec:nla、默认 /cert:deny、/from-stdin:force，密码经 stdin），不内嵌或重写协议栈；已用临时解包的 FreeRDP 3.35.0 验证实际回环连接尝试、传输失败报告与主动停止，用户提供的真实 Windows 主机 NLA 认证已在诊断用临时证书接受下验证通过，但未做图形桌面显示验收。默认使用严格校验。`rdp <完整会话路径>` 已接入原生 `NSAlert`：先做 X.224 协商，再用 TLS 获取证书；证书未通过检查时，显示目标、证书名称、SHA-256 指纹与风险，默认取消。仅明确选择“跳过并记住”后，才按主机和端口保存例外并使用 `/cert:ignore`。取消不读取密码。真实 Windows 主机已按此流程验证：证书探测、弹窗确认、NLA 认证与图形桌面显示全部通过。`scripts/bundle-app.py` 将 FreeRDP 及其依赖打包进 `MacXterm.app`（`@loader_path` + ad-hoc 签名），应用优先使用内置客户端，无需用户另行安装 FreeRDP。主界面已通过 `openSession` 发起 RDP 并接入 `RDPCertificateAlert`，VNC 经 `MXLongTailActions.showVNC` 接入图形显示（Tight/ZRLE/Hextile/CopyRect/Raw 编码 + 键鼠与滚轮）。
 
 ---
 
@@ -145,9 +145,9 @@
 - ZModem 传输
 - 宏/脚本录制
 
-**功能层进展**：按用户要求并行实现以上五项。多重执行作用于明确选中的本地窗格；宏录制需显式传入非敏感输入。系统 OpenSSH 三类转发（本地、远程、动态 SOCKS）已在隔离的本机 `sshd` 上完成真实数据往返；错误主机密钥被拒，停止后监听关闭，临时密钥目录已清理，未改用户 SSH 配置。串口使用伪终端验证（20 轮二进制收发与 termios 恢复），本机只枚举到调试控制台、蓝牙及一个未识别节点，无确认的 TX–RX 回环适配器，未打开物理设备；物理回环测试默认跳过，需显式设置设备确认环境变量。ZModem 使用外部 lrzsz，除本机 256 KiB 二进制往返及同名保护外，已通过隔离 `sshd` 实测上传、下载和远端同名冲突保护（临时驱动，仓库仅保留需要 `LRZSZ_TEST_BIN` 的本地真实收发用例）。提交和推送需另行确认。
+**功能层进展**：按用户要求并行实现以上五项。多重执行作用于明确选中的本地窗格；宏录制需显式传入非敏感输入。系统 OpenSSH 三类转发（本地、远程、动态 SOCKS）已在隔离的本机 `sshd` 上完成真实数据往返；错误主机密钥被拒，停止后监听关闭，临时密钥目录已清理，未改用户 SSH 配置。串口使用伪终端验证（20 轮二进制收发与 termios 恢复），本机只枚举到调试控制台、蓝牙及一个未识别节点，无确认的 TX–RX 回环适配器，未打开物理设备；物理回环测试默认跳过，需显式设置设备确认环境变量。ZModem 使用外部 lrzsz，除本机 256 KiB 二进制往返及同名保护外，已通过隔离 `sshd` 实测上传、下载和远端同名冲突保护（临时驱动，仓库仅保留需要 `LRZSZ_TEST_BIN` 的本地真实收发用例）。ZModem 另已实现终端流自动接管：跨块识别 `**\x18B00`/`**\x18B01` 引导头，接管期间暂停终端渲染与远端键盘输入，由独立读写队列驱动 lrzsz，结束后恢复并提示；默认接收目录 `~/Downloads/MacXterm ZModem`（同名不覆盖），发送经可注入 `pendingSendFile`（默认无文件回写 CAN 取消）；覆盖本地 PTY 与 SSH 终端，串口面板未接入；真实 lrzsz 本地自动收发与隔离 sshd 交互式下载/发送/同名保护/传输后继续 shell 命令通过，交互式压测 15/16，一次尾包竞态见 HANDOFF。提交和推送需另行确认。
 
-**UI 状态**：多重执行、SSH 隧道、串口、ZModem、宏均无主界面入口；菜单「宏」仅显示状态栏提示。
+**UI 状态**：长尾面板入口由 `MXLongTailActions` 提供（宏、多重执行、SSH 转发、串口、VNC、ZModem 面板）；ZModem 另支持终端流自动接管（本地 PTY 与 SSH 终端，串口面板未接入，暂无传输进度 UI）；菜单「宏」仍仅显示状态栏提示。
 
 ---
 
@@ -155,11 +155,11 @@
 
 **目标**：按 `pixel-spec.md` 实现 MobaXterm 风格 macOS 原生主界面，代码位于 `Sources/MacXterm/UI/`。
 
-**阶段结果**：13 个 Swift 文件已落地。`main.swift` 无参数启动 `NSApplication` + `MXAppDelegate` → `MXMainWindowController`，打包的 `MacXterm.app` 与 `swift run MacXterm` 共用该入口。深色基准与 `MXTheme` 深浅色 token（菜单/⌘T 切换）；原生透明标题栏预留 28px 交通灯空间、屏幕顶部 App 菜单、系统 overlay 滚动条；工具栏、标签栏（快速连接 `user@host`）、会话树、主页（最近 9 个会话与搜索）、`MXTerminalView`/`MXTerminalSplitView` 终端与分屏、`MXSFTPPanelView` 本地/远程文件浏览与传输、`MXStatusBarView` 状态栏均已实现。连接点：`SessionService` + `KeychainCredentialStore`、`TabManager`/`PtySession`、`MXSSHReconnectController`（`SSHConnection`/`SSHSession` + `ConnectionManager` 自动重连，首次主机密钥 `NSAlert` 指纹确认）、`RDPClient` + `RDPCertificateAlert`、`LocalSftpClient` / `RemoteSftpClient`。SSH 终端与 SFTP 的 RSA 私钥、ssh-agent、bcrypt 加密私钥认证经系统 `/usr/bin/ssh` 回退（`SystemSSHSession` / `SystemSSHSftpTransport`，主机密钥原生确认 + 临时 known_hosts，askpass 一次性 socket）；SFTP 支持符号链接跳过、`.macxterm-part` 断点续传（仅普通且小于待传文件的临时文件）、优先 posix-rename 的原子替换与备份-回滚回退、失败/取消清理；终端宽度由生成的 Unicode 16.0.0 表给出。
+**阶段结果**：13 个 Swift 文件已落地。`main.swift` 无参数启动 `NSApplication` + `MXAppDelegate` → `MXMainWindowController`，打包的 `MacXterm.app` 与 `swift run MacXterm` 共用该入口。深色基准与 `MXTheme` 深浅色 token（菜单/⌘T 切换）；原生透明标题栏预留 28px 交通灯空间、屏幕顶部 App 菜单、系统 overlay 滚动条；工具栏、标签栏（快速连接 `user@host`）、会话树、主页（最近 9 个会话与搜索）、`MXTerminalView`/`MXTerminalSplitView` 终端与分屏、`MXSFTPPanelView` 本地/远程文件浏览与传输、`MXStatusBarView` 状态栏均已实现。连接点：`SessionService` + `KeychainCredentialStore`、`TabManager`/`PtySession`、`MXSSHReconnectController`（`SSHConnection`/`SSHSession` + `ConnectionManager` 自动重连，首次主机密钥 `NSAlert` 指纹确认）、`RDPClient` + `RDPCertificateAlert`、`LocalSftpClient` / `RemoteSftpClient`。SSH 终端与 SFTP 的 RSA 私钥、ssh-agent、bcrypt 加密私钥认证经系统 `/usr/bin/ssh` 回退（`SystemSSHSession` / `SystemSSHSftpTransport`，主机密钥原生确认 + 临时 known_hosts，askpass 一次性 socket）；SFTP 支持符号链接跳过、`.macxterm-part` 断点续传（仅普通且小于待传文件的临时文件）、优先 posix-rename 的原子替换与备份-回滚回退、失败/取消清理；终端宽度由生成的 Unicode 16.0.0 表给出。本轮并行补齐功能缺口：VNC 高级编码（Tight/ZRLE/Hextile/CopyRect）与滚轮；ZModem 终端流自动接管（本地 PTY 与 SSH 终端）；纯 Swift SSH 认证（`OpenSSHBcrypt` 的 bcrypt_pbkdf + AES-256-CTR 解密、`Vendor/swift-nio-ssh` 自定义公钥签名入口支持 RSA 与 ssh-agent；仅非 aes256-ctr 的 bcrypt 带口令时仍回退系统 ssh）。
 
-**验收状态**：UI 兼容测试 34 项通过，全套 217 项 0 失败（默认跳过 16 项回环/硬件依赖，启用后仅跳过物理串口 1 项）；`SFTPSshdIntegrationTests` 在隔离 sshd/sftp-server 上实测 12 项（含 RSA、bcrypt askpass、错误口令映射、ssh-agent、主机密钥拒绝、续传/清理/原子覆盖、符号链接跳过、终端交互 shell RSA/bcrypt、旧临时文件大于本地时重写、非普通文件临时路径拒绝、非首选 pinned 拒绝）；`TermWidthTests` 18 项、`SystemSSHTests` 均通过。真实 GUI 已验证入口、布局、主题切换、⌘T 快捷键、终端输入与选区复制、SFTP 本地/远程面板及长尾面板层级；打包与 ad-hoc 签名验证通过。像素叠图比对因仓库无参考截图未做，不宣称视觉对齐达标。
+**验收状态**：UI 兼容测试 34 项通过，全套 264 项 0 失败（默认跳过 22 项回环/硬件依赖，启用后仅跳过物理串口 1 项）；`SFTPSshdIntegrationTests` 13 项（含纯 Swift RSA/bcrypt/agent、legacy bcrypt 系统回退与 askpass、主机密钥拒绝、续传/清理/原子覆盖、符号链接跳过、legacy bcrypt 终端交互 shell 等）；`PureSwiftSSHSshdIntegrationTests` 3 项（明文 RSA、bcrypt Ed25519/ECDSA/RSA、ssh-agent 的交互 shell 与 SFTP 往返）；`VNCEncodingTests` 20 项、`ZModemAutoTests` 16 项、`TermWidthTests` 18 项、`SystemSSHTests` 均通过。真实 GUI 已验证入口、布局、主题切换、⌘T 快捷键、终端输入与选区复制、SFTP 本地/远程面板及长尾面板层级；打包与 ad-hoc 签名验证通过。像素叠图比对因仓库无参考截图未做，不宣称视觉对齐达标。
 
-**未覆盖**：NIOSSH 纯 Swift 路径本身仍不支持 RSA/agent/bcrypt（自动走系统 ssh，不读用户 ssh_config，ProxyJump 不生效）；SFTP 续传只比较大小不做内容校验，标准 RENAME 的备份-回滚回退非原子且断线可能遗留备份，同名既有普通 `.macxterm-part` 视为续传片段，符号链接一律跳过；VNC 高级编码（Tight/ZRLE/Hextile）与滚轮；ZModem 未直连 SSH 通道；像素叠图比对。
+**未覆盖**：纯 Swift bcrypt 解密仅支持 aes256-ctr（其他加密算法带口令时仍回退系统 ssh，不读用户 ssh_config，ProxyJump 不生效）；VNC 高级编码仅保证 32bpp depth24 true-color，Tight PNG 不支持，未对接真实 VNC 服务器；ZModem 自动接管未接入串口面板，发送需注入待发送文件，无传输进度 UI，交互式压测 15/16 存在一次尾包竞态（见 HANDOFF）；SFTP 续传只比较大小不做内容校验，标准 RENAME 的备份-回滚回退非原子且断线可能遗留备份，同名既有普通 `.macxterm-part` 视为续传片段，符号链接一律跳过；VNC 持久 zlib 流极端数据可能误判重置、JPEG 未限制源图像素尺寸；ssh-agent 签名同步占用 NIO event loop（单次收发 5 秒超时）；像素叠图比对。
 
 ---
 

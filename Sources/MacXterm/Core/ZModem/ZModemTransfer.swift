@@ -1,10 +1,18 @@
 import Darwin
 import Foundation
 
-enum ZModemError: Error, Equatable {
+enum ZModemError: Error, LocalizedError, Equatable {
     case missingDependency(String)
     case invalidPath(URL)
     case transferFailed(Int32)
+
+    var errorDescription: String? {
+        switch self {
+        case .missingDependency(let name): return "缺少依赖：\(name)"
+        case .invalidPath(let url): return "无效路径：\(url.path)"
+        case .transferFailed(let status): return "lrzsz 异常退出（状态 \(status)）"
+        }
+    }
 }
 
 /// Requires Homebrew lrzsz and macOS sandbox-exec. Use separate workers for blocking reads and writes.

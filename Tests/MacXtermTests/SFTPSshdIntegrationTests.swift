@@ -17,6 +17,8 @@ final class SFTPSshdIntegrationTests: XCTestCase {
         let clientKey: String
         let rsaKey: String
         let encryptedKey: String
+        /// bcrypt + aes128-ctr：纯 Swift 路径仅支持 aes256-ctr，此密钥继续覆盖系统 ssh 回退与 askpass。
+        let legacyKey: String
         let passphrase = "macxterm-test-passphrase"
         var sftpRoot: String { root.appendingPathComponent("sftp").path }
 
@@ -30,18 +32,19 @@ final class SFTPSshdIntegrationTests: XCTestCase {
             try fm.createDirectory(atPath: rootURL.appendingPathComponent("sftp").path, withIntermediateDirectories: false)
             func path(_ name: String) -> String { rootURL.appendingPathComponent(name).path }
             let passphraseValue = "macxterm-test-passphrase"
-            for key in ["host", "host-rsa", "client", "rsa", "encrypted"] {
+            for key in ["host", "host-rsa", "client", "rsa", "encrypted", "legacy"] {
                 let generator = Process()
                 generator.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
-                var args = ["-q", "-N", key == "encrypted" ? passphraseValue : "", "-f", path(key)]
+                var args = ["-q", "-N", (key == "encrypted" || key == "legacy") ? passphraseValue : "", "-f", path(key)]
                 args += (key == "rsa" || key == "host-rsa") ? ["-t", "rsa", "-b", "2048"] : ["-t", "ed25519"]
+                if key == "legacy" { args += ["-Z", "aes128-ctr"] }
                 generator.arguments = args
                 try generator.run()
                 generator.waitUntilExit()
                 guard generator.terminationStatus == 0 else { throw Failure.keygen }
             }
             var authorized = ""
-            for key in ["client", "rsa", "encrypted"] {
+            for key in ["client", "rsa", "encrypted", "legacy"] {
                 authorized += try String(contentsOfFile: path(key + ".pub"), encoding: .utf8)
             }
             try authorized.write(toFile: path("authorized_keys"), atomically: true, encoding: .utf8)
@@ -100,6 +103,7 @@ final class SFTPSshdIntegrationTests: XCTestCase {
             clientKey = path("client")
             rsaKey = path("rsa")
             encryptedKey = path("encrypted")
+            legacyKey = path("legacy")
         }
 
         func stop() {
@@ -368,11 +372,12 @@ final class SFTPSshdIntegrationTests: XCTestCase {
         XCTAssertFalse(client.isConnected)
     }
 
-    func testSFTPRSAPrivateKeyUsesSystemSSH() async throws {
+    func testSFTPRSAPrivateKeyUsesPureSwift() async throws {
         let fixture = try enabled()
         defer { fixture.stop() }
-        XCTAssertTrue(SystemSSHSupport.requiresSystemSSH(.privateKey(path: fixture.rsaKey, passphrase: nil)))
+        XCTAssertFalse(SystemSSHSupport.requiresSystemSSH(.privateKey(path: fixture.rsaKey, passphrase: nil)))
         XCTAssertFalse(SystemSSHSupport.requiresSystemSSH(.privateKey(path: fixture.clientKey, passphrase: nil)))
+        XCTAssertFalse(SystemSSHSupport.requiresSystemSSH(.sshAgent))
         let client = client(fixture, key: fixture.rsaKey)
         var confirmed: [String] = []
         client.hostKeyConfirmation = { fingerprint in
@@ -380,16 +385,17 @@ final class SFTPSshdIntegrationTests: XCTestCase {
             return true
         }
         try await roundTrip(client, fixture: fixture, tag: "rsa")
-        XCTAssertEqual(confirmed, [fixture.hostFingerprint], "系统 ssh 回退必须先用确认过的指纹")
+        XCTAssertTrue(confirmed.isEmpty, "RSA 已走纯 Swift NIOSSH，不应触发系统回退的确认闭包")
     }
 
     func testSFTPRejectsUnconfirmedHostKeyBeforeAuthentication() async throws {
         let fixture = try enabled()
         defer { fixture.stop() }
-        let client = client(fixture, key: fixture.rsaKey)
-        client.hostKeyConfirmation = { _ in false }
+        // 系统 ssh 回退路径：legacy bcrypt 私钥，用户拒绝主机密钥指纹。
+        let fallback = client(fixture, key: fixture.legacyKey, passphrase: fixture.passphrase)
+        fallback.hostKeyConfirmation = { _ in false }
         do {
-            try await client.connect()
+            try await fallback.connect()
             XCTFail("拒绝主机密钥后不应连接成功")
         } catch {
             guard case SftpError.hostKeyRejected = error else {
@@ -397,17 +403,42 @@ final class SFTPSshdIntegrationTests: XCTestCase {
                 return
             }
         }
-        XCTAssertFalse(client.isConnected)
+        XCTAssertFalse(fallback.isConnected)
+        // 纯 Swift NIOSSH 路径：hostKeyPolicy.custom 返回 false 时同样不得连接。
+        let pure = client(fixture, key: fixture.rsaKey)
+        pure.hostKeyPolicy = .custom { _ in false }
+        pure.hostKeyConfirmation = nil
+        do {
+            try await pure.connect()
+            XCTFail("NIOSSH 路径拒绝主机密钥后不应连接成功")
+        } catch {
+            XCTAssertFalse(pure.isConnected)
+        }
     }
 
-    func testSFTPBcryptEncryptedPrivateKeyUsesAskpass() async throws {
+    func testSFTPBcryptEncryptedPrivateKeyUsesPureSwift() async throws {
         let fixture = try enabled()
         defer { fixture.stop() }
         let method = SSHAuthMethod.privateKey(path: fixture.encryptedKey, passphrase: fixture.passphrase)
-        XCTAssertTrue(SystemSSHSupport.requiresSystemSSH(method))
+        XCTAssertFalse(SystemSSHSupport.requiresSystemSSH(method), "aes256-ctr 的 bcrypt 私钥已由纯 Swift 解密")
         let client = client(fixture, key: fixture.encryptedKey, passphrase: fixture.passphrase)
-        client.hostKeyConfirmation = { _ in true }
         try await roundTrip(client, fixture: fixture, tag: "bcrypt")
+    }
+
+    /// 纯 Swift 尚未实现的 bcrypt 加密算法（aes128-ctr）继续走系统 ssh 回退 + askpass socket。
+    func testSFTPLegacyBcryptCipherUsesSystemSSHAskpass() async throws {
+        let fixture = try enabled()
+        defer { fixture.stop() }
+        let method = SSHAuthMethod.privateKey(path: fixture.legacyKey, passphrase: fixture.passphrase)
+        XCTAssertTrue(SystemSSHSupport.requiresSystemSSH(method))
+        let client = client(fixture, key: fixture.legacyKey, passphrase: fixture.passphrase)
+        var confirmed: [String] = []
+        client.hostKeyConfirmation = { fingerprint in
+            confirmed.append(fingerprint)
+            return true
+        }
+        try await roundTrip(client, fixture: fixture, tag: "legacy")
+        XCTAssertEqual(confirmed, [fixture.hostFingerprint], "系统 ssh 回退必须先用确认过的首选指纹")
     }
 
     func testSFTPBcryptWrongPassphraseFailsWithoutConnecting() async throws {
@@ -419,9 +450,9 @@ final class SFTPSshdIntegrationTests: XCTestCase {
             try await client.connect()
             XCTFail("错误口令不应通过认证")
         } catch {
-            // ssh 以 255 退出且诊断含 Permission denied；映射应保留认证失败语义。
-            guard case SftpError.authFailed = error else {
-                XCTFail("应报告认证失败，实际：\(error)")
+            // 纯 Swift 解密在发起认证前就应识别错误口令，不再回退系统 ssh。
+            guard case SftpError.keyFailed = error else {
+                XCTFail("应报告私钥口令错误，实际：\(error)")
                 return
             }
             XCTAssertFalse(client.isConnected)
@@ -443,13 +474,12 @@ final class SFTPSshdIntegrationTests: XCTestCase {
         }
     }
 
-    /// 系统 ssh 终端回退：PTY 中运行交互 shell，写入命令并核对回显与退出码。
-    func testSystemSSHSessionRunsShellWithRSAAndBcrypt() async throws {
+    /// 系统 ssh 终端回退：仅 legacy bcrypt 加密算法仍需回退；PTY 中运行交互 shell 并核对回显与退出码。
+    func testSystemSSHSessionRunsShellWithLegacyBcrypt() async throws {
         let fixture = try enabled()
         defer { fixture.stop() }
         let cases: [(String, String?, String)] = [
-            (fixture.rsaKey, nil, "MX_RSA_SHELL_OK"),
-            (fixture.encryptedKey, fixture.passphrase, "MX_BCRYPT_SHELL_OK")
+            (fixture.legacyKey, fixture.passphrase, "MX_LEGACY_BCRYPT_SHELL_OK")
         ]
         for (key, passphrase, marker) in cases {
             let config = SSHConfig(host: "127.0.0.1", port: fixture.port, user: NSUserName(),
@@ -613,7 +643,7 @@ final class SFTPSshdIntegrationTests: XCTestCase {
         XCTAssertEqual(scanned.count, 2)
         XCTAssertEqual(scanned.first?.fingerprint, fixture.hostFingerprint)
         XCTAssertTrue(scanned.contains { $0.fingerprint == fixture.hostRSAFingerprint })
-        // 用 RSA 客户端私钥触发系统 ssh 回退，验证回退路径的 pinned 选择。
+        // RSA 私钥现已走纯 Swift NIOSSH：pinned 只 pin 非首选 RSA 主机密钥时，对服务器首选 ed25519 必须拒绝。
         let client = client(fixture, key: fixture.rsaKey)
         client.hostKeyPolicy = .pinned(fingerprints: [fixture.hostRSAFingerprint])
         client.hostKeyConfirmation = nil
@@ -621,10 +651,15 @@ final class SFTPSshdIntegrationTests: XCTestCase {
             try await client.connect()
             XCTFail("pinned 只 pin 非首选密钥时应拒绝，而不是把它与未确认的首选混用")
         } catch {
-            guard case SftpError.hostKeyRejected = error else {
-                XCTFail("应报告主机密钥被拒绝，实际：\(error)")
-                return
+            let rejected: Bool
+            if case SftpError.hostKeyRejected = error {
+                rejected = true
+            } else if case SSHError.hostKeyRejected = error {
+                rejected = true
+            } else {
+                rejected = false
             }
+            XCTAssertTrue(rejected, "应报告主机密钥被拒绝，实际：\(error)")
         }
         XCTAssertFalse(client.isConnected)
     }

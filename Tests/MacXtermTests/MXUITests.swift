@@ -661,7 +661,7 @@ final class MXUITests: XCTestCase {
         XCTAssertThrowsError(try rsa.signature(for: payload, algorithm: "rsa-md5"))
     }
 
-    func testEncryptedKeyReportsUnsupportedInsteadOfForging() throws {
+    func testEncryptedKeyDecryptsWithCorrectPassphraseAndRejectsWrong() throws {
         let sshKeygen = "/usr/bin/ssh-keygen"
         guard FileManager.default.isExecutableFile(atPath: sshKeygen) else {
             throw XCTSkip("缺少 ssh-keygen，跳过加密私钥测试")
@@ -676,12 +676,15 @@ final class MXUITests: XCTestCase {
         try process.run()
         process.waitUntilExit()
         XCTAssertEqual(process.terminationStatus, 0)
-        XCTAssertThrowsError(try OpenSSHKey.parse(path: keyPath, passphrase: "passphrase-for-test")) { error in
+        let parsed = try OpenSSHKey.parse(path: keyPath, passphrase: "passphrase-for-test")
+        XCTAssertNotNil(parsed.privateKey, "bcrypt 加密的 Ed25519 私钥应解密并得到可用私钥")
+        XCTAssertNil(parsed.rsaKey)
+        XCTAssertThrowsError(try OpenSSHKey.parse(path: keyPath, passphrase: "definitely-wrong")) { error in
             guard case SSHError.keyLoadFailed(let message) = error else {
-                XCTFail("应明确报告 bcrypt 未实现，实际：\(error)")
+                XCTFail("错误口令应报告 keyLoadFailed，实际：\(error)")
                 return
             }
-            XCTAssertTrue(message.contains("未实现") || message.contains("bcrypt"))
+            XCTAssertTrue(message.contains("口令") || message.contains("bcrypt") || message.contains("解密"))
         }
     }
 

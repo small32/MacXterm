@@ -2,8 +2,9 @@ import Foundation
 import Crypto
 import NIOSSH
 
-/// OpenSSH 私钥文件解析器：支持 Ed25519、ECDSA P-256/P-384/P-521 与 RSA。
-/// RSA 返回自定义签名器（NIOSSHPrivateKey 未暴露 RSA 构造入口）；bcrypt 加密私钥未实现。
+/// OpenSSH 私钥文件解析器：支持 Ed25519、ECDSA P-256/P-384/P-521 与 RSA，
+/// 以及口令保护的 bcrypt + aes256-ctr 私钥（纯 Swift 解密，见 `OpenSSHBcrypt`）。
+/// RSA 返回自定义签名器（由 vendored NIOSSH 的自定义签名入口接入认证）。
 /// 不打印、不落盘密钥内容；只用于把 `~/.ssh/id_*` 这类文件转成认证凭据。
 public enum OpenSSHKey {
     public enum KeyAlgorithm: Equatable {
@@ -28,7 +29,7 @@ public enum OpenSSHKey {
         public let algorithm: KeyAlgorithm
         /// Ed25519/ECDSA 返回可直接交给 NIOSSH 的私钥；RSA 时为 nil。
         public let privateKey: NIOSSHPrivateKey?
-        /// RSA 私钥（仅 OpenSSH 明文格式）；其他算法为 nil。
+        /// RSA 私钥（明文或已解密的 bcrypt 私钥）；其他算法为 nil。
         public let rsaKey: SSHRSAPrivateKey?
 
         internal init(algorithm: KeyAlgorithm, privateKey: NIOSSHPrivateKey? = nil, rsaKey: SSHRSAPrivateKey? = nil) {
@@ -106,7 +107,7 @@ public enum OpenSSHKey {
         }
         guard let cipher = reader.readString(),
               let kdf = reader.readString(),
-              let _ = reader.readString() else { throw SSHError.keyLoadFailed("头部截断") }
+              let kdfOptions = reader.readString() else { throw SSHError.keyLoadFailed("头部截断") }
         let cipherName = String(decoding: cipher, as: UTF8.self)
         let kdfName = String(decoding: kdf, as: UTF8.self)
 
@@ -115,20 +116,40 @@ public enum OpenSSHKey {
         guard let _ = reader.readString() else { throw SSHError.keyLoadFailed("缺少公钥段") }
         guard let privateBlock = reader.readString() else { throw SSHError.keyLoadFailed("缺少私钥段") }
 
-        guard cipherName == "none" else {
-            if kdfName == "bcrypt" {
-                // 现有 SwiftPM 依赖不含 bcrypt_pbkdf 与 AES-CTR；不伪造解密。
-                throw SSHError.keyLoadFailed("加密私钥（bcrypt）暂不支持解密：缺少 bcrypt_pbkdf 与 AES-CTR 实现")
-            }
-            throw SSHError.keyLoadFailed("不支持的私钥加密方式: \(cipherName)")
+        if cipherName == "none" {
+            return try parsePrivateBlock(privateBlock, wasEncrypted: false)
         }
-
-        return try parsePrivateBlock(privateBlock)
+        guard kdfName == "bcrypt" else {
+            throw SSHError.keyLoadFailed("不支持的私钥密钥派生方式: \(kdfName)")
+        }
+        guard cipherName == "aes256-ctr" else {
+            // 其他 bcrypt 加密算法（aes*-cbc/gcm、chacha20-poly1305 等）仍未实现，保留系统 ssh 回退。
+            throw SSHError.keyLoadFailed("暂不支持解密该 bcrypt 加密私钥的加密算法: \(cipherName)（当前仅支持 aes256-ctr）")
+        }
+        guard let passphrase, !passphrase.isEmpty else {
+            throw SSHError.keyLoadFailed("私钥已加密（\(cipherName)），需要提供口令")
+        }
+        var options = BinaryReader(kdfOptions)
+        guard let salt = options.readString(), let rounds = options.readUInt32(), rounds >= 1 else {
+            throw SSHError.keyLoadFailed("bcrypt 私钥 KDF 参数无效")
+        }
+        // 防御异常 rounds 造成的长时间 CPU 消耗；正常 ssh-keygen 默认仅 16 轮。
+        guard rounds <= maxBcryptRounds else {
+            throw SSHError.keyLoadFailed("bcrypt 私钥 rounds 过大（\(rounds)）")
+        }
+        let decrypted = try OpenSSHBcrypt.decryptPrivateKeyBlock(
+            ciphertext: privateBlock, passphrase: passphrase, salt: salt, rounds: Int(rounds))
+        return try parsePrivateBlock(decrypted, wasEncrypted: true)
     }
 
-    private static func parsePrivateBlock(_ block: Data) throws -> ParsedKey {
+    private static let maxBcryptRounds: UInt32 = 1_000_000
+
+    private static func parsePrivateBlock(_ block: Data, wasEncrypted: Bool) throws -> ParsedKey {
         var r = BinaryReader(block)
         guard let check1 = r.readUInt32(), let check2 = r.readUInt32(), check1 == check2 else {
+            if wasEncrypted {
+                throw SSHError.keyLoadFailed("私钥口令错误：bcrypt 解密校验失败（口令不正确或私钥已损坏）")
+            }
             throw SSHError.keyLoadFailed("私钥校验失败（数据损坏）")
         }
         guard let keyTypeBytes = r.readString() else { throw SSHError.keyLoadFailed("缺少密钥类型") }

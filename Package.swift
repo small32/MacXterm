@@ -8,7 +8,8 @@ let package = Package(
         .executable(name: "MacXterm", targets: ["MacXterm"])
     ],
     dependencies: [
-        .package(url: "https://github.com/apple/swift-nio-ssh.git", from: "0.15.5"),
+        // swift-nio-ssh 0.15.5 的本地副本，仅新增自定义公钥认证签名入口（见 Vendor/swift-nio-ssh 内改动）。
+        .package(path: "Vendor/swift-nio-ssh"),
         .package(url: "https://github.com/apple/swift-nio.git", from: "2.81.0"),
         .package(url: "https://github.com/apple/swift-crypto.git", "1.0.0"..<"6.0.0")
     ],

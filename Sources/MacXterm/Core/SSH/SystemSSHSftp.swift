@@ -1,7 +1,7 @@
 import Foundation
 
 /// 通过系统 `/usr/bin/ssh -s <host> sftp` 子进程收发 SFTP v3 帧。
-/// 用于 NIOSSH 不支持的认证方式：RSA 私钥、ssh-agent、bcrypt 加密私钥。
+/// 用于纯 Swift 路径尚不能处理的认证方式（如非 aes256-ctr 的 bcrypt 加密私钥），以及显式指定的系统回退方案。
 /// 口令只经 SystemSSHSupport 的 askpass 一次性 socket 传递，主机密钥由临时 known_hosts 严格校验。
 final class SystemSSHSftpTransport: @unchecked Sendable {
     private let process = Process()

@@ -69,20 +69,20 @@ public enum SystemSSHSupport {
 
     // MARK: - 认证路径判定
 
-    /// 返回需要系统 SSH 的认证方案；返回 nil 表示继续走现有 NIOSSH 路径。
-    /// 私钥读取/格式等其他错误不在这里改写，调用方回到 NIOSSH 路径后会原样抛出。
+    /// 返回需要系统 SSH 的认证方案；返回 nil 表示继续走纯 Swift NIOSSH 路径。
+    /// 纯 Swift 路径现已覆盖：密码、明文/口令 bcrypt（aes256-ctr）的 Ed25519/ECDSA/RSA 私钥、ssh-agent。
+    /// 仅当 bcrypt 私钥使用了尚未实现的加密算法（如 aes256-cbc、chacha20-poly1305）且提供了口令时，
+    /// 仍返回 `.encryptedPrivateKey` 交由系统 ssh 的 askpass 处理；口令错误/缺失等其他错误不在这里改写，
+    /// 调用方回到 NIOSSH 路径后会原样抛出。
     public static func systemSSHAuthentication(for authMethod: SSHAuthMethod) -> SystemSSHAuthPlan? {
         switch authMethod {
         case .sshAgent:
-            return .agent
+            return nil
         case .password, .custom:
             return nil
         case .privateKey(let path, let passphrase):
             do {
-                let parsed = try OpenSSHKey.parse(path: path, passphrase: passphrase)
-                if parsed.rsaKey != nil {
-                    return .rsaPrivateKey(path: path)
-                }
+                _ = try OpenSSHKey.parse(path: path, passphrase: passphrase)
                 return nil
             } catch SSHError.keyLoadFailed(let message) where isBcryptPassphraseUnsupported(message) {
                 guard let passphrase, !passphrase.isEmpty else { return nil }
@@ -93,7 +93,7 @@ public enum SystemSSHSupport {
         }
     }
 
-    /// `.sshAgent`、明文 RSA 私钥、带口令的 bcrypt 加密私钥返回 true；密码、custom、明文 Ed25519/ECDSA 返回 false。
+    /// 仅当私钥为纯 Swift 尚未支持的 bcrypt 加密算法且带口令时返回 true；其余认证方式均走纯 Swift NIOSSH。
     public static func requiresSystemSSH(_ authMethod: SSHAuthMethod) -> Bool {
         systemSSHAuthentication(for: authMethod) != nil
     }

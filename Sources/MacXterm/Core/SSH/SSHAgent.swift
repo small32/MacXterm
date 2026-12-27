@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 
 /// SSH_AUTH_SOCK 上的 OpenSSH agent 客户端（Unix domain socket，逐帧 length + payload）。
-/// 仅实现列密钥与请求签名；NIOSSH 不接受外部签名器，因此尚未接入 SSHConnection 认证。
+/// 仅实现列密钥与请求签名；由 SSHConnection 通过 vendored NIOSSH 的自定义签名入口接入公钥认证。
 public struct SSHAgentClient: Sendable {
     private let socketPath: String
 

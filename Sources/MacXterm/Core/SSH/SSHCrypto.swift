@@ -180,7 +180,7 @@ enum SSHDER {
 }
 
 /// 安全框架导入的 RSA 私钥，仅用于 SSH 签名；不导出私钥材料。
-/// 当前 NIOSSH 不接受自定义签名器，因此本类型独立提供解析后的签名能力。
+/// 通过 vendored NIOSSH 的自定义签名入口接入认证；本类型负责解析与 PKCS#1 v1.5 签名。
 public final class SSHRSAPrivateKey: @unchecked Sendable {
     /// SSH 公钥线格式（`string "ssh-rsa" + mpint e + mpint n`）。
     public let publicKeyBlob: Data

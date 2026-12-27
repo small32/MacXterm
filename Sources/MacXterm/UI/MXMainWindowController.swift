@@ -70,7 +70,13 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
     private var rdpClients: [String: RDPClient] = [:]
     private var reconnectControllers: [UUID: MXSSHReconnectController] = [:]
 
+    private func cancelZModem(on pane: UUID) {
+        splitView.subviews.compactMap { $0 as? MXTerminalView }
+            .first(where: { $0.paneID == pane })?.cancelZModemTransfer()
+    }
+
     private func cleanupPane(_ pane: UUID) {
+        cancelZModem(on: pane)
         remoteInput.removeValue(forKey: pane)
         remoteResize.removeValue(forKey: pane)
         remoteConnections.removeValue(forKey: pane)
@@ -101,6 +107,8 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
         super.init(window: window)
         window.delegate = self
         window.contentView = root
+        NotificationCenter.default.addObserver(self, selector: #selector(zModemStatusDidChange(_:)),
+                                               name: MXTerminalView.zModemStatusDidChange, object: nil)
         root.onLayout = { [weak self] in self?.layoutInnerViews() }
         buildToolbar()
         buildSidebar()
@@ -112,6 +120,7 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
         root.layoutSubtreeIfNeeded()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+    deinit { NotificationCenter.default.removeObserver(self) }
 
     public static func defaultStoreURL() -> URL {
         if let override = ProcessInfo.processInfo.environment["MACXTERM_HOME"], !override.isEmpty {
@@ -358,6 +367,7 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
             onStateChange: { [weak self] state in
                 DispatchQueue.main.async {
                     guard let self, self.reconnectControllers[pane] != nil else { return }
+                    if state != .connected { self.cancelZModem(on: pane) }
                     self.root.statusBar.statusText = "\(session.displayAddr) · \(self.describe(state))"
                 }
             }
@@ -475,6 +485,12 @@ extension MXMainWindowController {
     @objc func showForwardingAction() { _ = longTail.showForwarding(from: window) }
     @objc func showSerialAction() { _ = longTail.showSerial(from: window) }
     @objc func showZModemAction() { _ = longTail.showZModem(from: window) }
+    @objc private func zModemStatusDidChange(_ notification: Notification) {
+        guard let view = notification.object as? MXTerminalView,
+              splitView.subviews.contains(where: { $0 === view }),
+              let text = view.zModemStatusText else { return }
+        root.statusBar.statusText = text
+    }
     @objc func toggleTheme() {
         themeMode = themeMode == .dark ? .light : .dark
         MXTheme.mode = themeMode

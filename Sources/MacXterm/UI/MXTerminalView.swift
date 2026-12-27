@@ -2,10 +2,24 @@ import AppKit
 
 public final class MXTerminalView: NSView {
     public let paneID: UUID
+    public static let zModemStatusDidChange = Notification.Name("MXTerminalView.zModemStatusDidChange")
     public let screen = TermScreen(cols: 120, rows: 32)
     public var onInput: ((Data) -> Void)?
     public var onResize: ((UInt16, UInt16) -> Void)?
+    public var onZModemStatus: ((String) -> Void)?
     public private(set) var selectedText: String = ""
+    public private(set) var zModemStatusText: String?
+    public private(set) var zModemLastReceivedFiles: [URL] = []
+    public var isZModemTransferActive: Bool { activeZModem != nil }
+    var zModemConfiguration = ZModemAutoConfiguration()
+    private struct ActiveZModem {
+        let id: UInt64
+        let direction: ZModemDirection
+        let session: ZModemAutoSession
+    }
+    private var activeZModem: ActiveZModem?
+    private var nextZModemID: UInt64 = 0
+    private var zModemRouter = ZModemStreamRouter()
     private var lastCols = 0
     private var lastRows = 0
     private struct CellPosition {
@@ -29,19 +43,126 @@ public final class MXTerminalView: NSView {
         screen.onClipboardWrite = { PtySession.setClipboardText($0) }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+    deinit { activeZModem?.session.cancel() }
 
     public override var isFlipped: Bool { true }
     public override var acceptsFirstResponder: Bool { true }
+
+    public override func viewWillMove(toSuperview newSuperview: NSView?) {
+        if newSuperview == nil { abortZModemForTeardown() }
+        super.viewWillMove(toSuperview: newSuperview)
+    }
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil { abortZModemForTeardown() }
+        super.viewWillMove(toWindow: newWindow)
+    }
 
     private var terminalCharWidth: CGFloat {
         max(("M" as NSString).size(withAttributes: [.font: MXTheme.terminalFont]).width, 1)
     }
 
     public func feed(_ data: Data) {
+        for event in zModemRouter.consume(data) {
+            switch event {
+            case .terminal(let bytes):
+                renderTerminal(bytes)
+            case .begin(let direction, let bytes):
+                beginZModem(direction: direction, data: bytes)
+            case .transfer(let bytes):
+                activeZModem?.session.enqueueFromPeer(bytes)
+            }
+        }
+    }
+
+    private func renderTerminal(_ data: Data) {
         // 输出可能滚屏，旧的行号锚点会指向错误内容，直接失效选区。
         clearSelection()
         screen.feed(data)
         needsDisplay = true
+    }
+
+    private func beginZModem(direction: ZModemDirection, data: Data) {
+        nextZModemID &+= 1
+        let id = nextZModemID
+        let session = ZModemAutoSession(
+            direction: direction,
+            configuration: zModemConfiguration,
+            onOutput: { [weak self] bytes in self?.forwardZModemOutput(bytes, id: id) },
+            onCompletion: { [weak self] outcome in self?.finishZModem(outcome, id: id) }
+        )
+        activeZModem = ActiveZModem(id: id, direction: direction, session: session)
+        zModemLastReceivedFiles = []
+        updateZModemStatus(direction == .receive ? "ZModem 正在接收…" : "ZModem 正在发送…")
+        session.enqueueFromPeer(data)
+        session.start()
+    }
+
+    /// readForPeer 产出的协议数据仍经上层注入的远端写回闭包发送。
+    private func forwardZModemOutput(_ data: Data, id: UInt64) {
+        guard activeZModem?.id == id else { return }
+        onInput?(data)
+    }
+
+    private func finishZModem(_ outcome: ZModemAutoOutcome, id: UInt64) {
+        guard let active = activeZModem, active.id == id else { return }
+        activeZModem = nil
+        zModemRouter.reset()
+        let status: String
+        switch outcome {
+        case .completed(let files):
+            if active.direction == .receive {
+                zModemLastReceivedFiles = files
+                status = "ZModem 传输完成：\(files.count) 个文件"
+            } else {
+                zModemLastReceivedFiles = []
+                status = "ZModem 发送完成"
+            }
+        case .cancelled(let reason):
+            status = reason.map { "ZModem 已取消：\($0)" } ?? "ZModem 传输已取消"
+        case .failed(let reason):
+            status = "ZModem 传输失败：\(reason)"
+        }
+        updateZModemStatus(status)
+    }
+
+    private func updateZModemStatus(_ text: String) {
+        zModemStatusText = text
+        needsDisplay = true
+        onZModemStatus?(text)
+        NotificationCenter.default.post(name: Self.zModemStatusDidChange, object: self, userInfo: ["status": text])
+    }
+
+    public func clearZModemStatus() {
+        guard activeZModem == nil, zModemStatusText != nil else { return }
+        zModemStatusText = nil
+        needsDisplay = true
+    }
+
+    /// 取消当前自动传输并退出接管；后续远端字节立即恢复终端渲染。
+    public func cancelZModemTransfer() {
+        guard let active = activeZModem else { return }
+        activeZModem = nil
+        zModemRouter.reset()
+        onInput?(ZModemAutoSession.abortSequence)
+        active.session.cancel()
+        updateZModemStatus("ZModem 传输已取消")
+    }
+
+    private func abortZModemForTeardown() {
+        guard let active = activeZModem else { return }
+        activeZModem = nil
+        zModemRouter.reset()
+        active.session.cancel()
+    }
+
+    /// 接管期间把交互输入作为协议对端数据处理，不直接写入远端 shell。
+    private func sendUserInput(_ data: Data) {
+        if let active = activeZModem {
+            active.session.enqueueFromPeer(data)
+            return
+        }
+        onInput?(data)
     }
 
     public func applyTheme() {
@@ -131,6 +252,26 @@ public final class MXTerminalView: NSView {
             MXPalette.dark.brightText.withAlphaComponent(0.65).setFill()
             cursor.fill()
         }
+        if let status = zModemStatusText, !status.isEmpty {
+            drawZModemBanner(status)
+        }
+    }
+
+    private func drawZModemBanner(_ text: String) {
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: MXTheme.font(size: 11, weight: .medium),
+            .foregroundColor: MXPalette.dark.brightText
+        ]
+        let textSize = (text as NSString).size(withAttributes: attributes)
+        let width = min(max(0, bounds.width - 16), textSize.width + 20)
+        guard width > 20 else { return }
+        let banner = NSRect(x: max(8, bounds.width - width - 8), y: 6, width: width, height: 22)
+        NSColor.black.withAlphaComponent(0.84).setFill()
+        NSBezierPath(roundedRect: banner, xRadius: 4, yRadius: 4).fill()
+        (text as NSString).draw(with: NSRect(x: banner.minX + 10, y: banner.minY + 5,
+                                             width: banner.width - 20, height: textSize.height),
+                                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                                attributes: attributes, context: nil)
     }
 
     private func drawSelection(_ selection: SelectionRange, dirtyRect: NSRect,
@@ -196,7 +337,7 @@ public final class MXTerminalView: NSView {
             case "v":
                 clearSelection()
                 if let text = NSPasteboard.general.string(forType: .string) {
-                    onInput?(Data(text.utf8))
+                    sendUserInput(Data(text.utf8))
                 }
                 return
             case "c":
@@ -212,10 +353,10 @@ public final class MXTerminalView: NSView {
         clearSelection()
         guard let chars = event.characters, !chars.isEmpty else { return }
         if let sequence = controlSequence(for: event) {
-            onInput?(Data(sequence.utf8))
+            sendUserInput(Data(sequence.utf8))
             return
         }
-        onInput?(Data(chars.utf8))
+        sendUserInput(Data(chars.utf8))
     }
 
     private func controlSequence(for event: NSEvent) -> String? {
@@ -241,7 +382,7 @@ public final class MXTerminalView: NSView {
         clearSelection()
         let position = cellPosition(from: convert(event.locationInWindow, from: nil))
         if let encoded = screen.encodeMouseEvent(TermMouseEvent(kind: .press, button: .left, col: position.col, row: position.row)) {
-            onInput?(Data(encoded.utf8))
+            sendUserInput(Data(encoded.utf8))
             return
         }
         guard event.buttonNumber == 0 else { return }
@@ -253,7 +394,7 @@ public final class MXTerminalView: NSView {
     public override func mouseDragged(with event: NSEvent) {
         let position = cellPosition(from: convert(event.locationInWindow, from: nil))
         if let encoded = screen.encodeMouseEvent(TermMouseEvent(kind: .move, button: .left, col: position.col, row: position.row)) {
-            onInput?(Data(encoded.utf8))
+            sendUserInput(Data(encoded.utf8))
             return
         }
         guard selectionAnchor != nil else { return }
@@ -264,7 +405,7 @@ public final class MXTerminalView: NSView {
     public override func mouseUp(with event: NSEvent) {
         let position = cellPosition(from: convert(event.locationInWindow, from: nil))
         if let encoded = screen.encodeMouseEvent(TermMouseEvent(kind: .release, button: .left, col: position.col, row: position.row)) {
-            onInput?(Data(encoded.utf8))
+            sendUserInput(Data(encoded.utf8))
         }
     }
 
@@ -320,7 +461,7 @@ public final class MXTerminalView: NSView {
         let encoded = screen.encodeMouseEvent(TermMouseEvent(
             kind: event.deltaY > 0 ? .wheelUp : .wheelDown, button: .none,
             col: screen.cursorX, row: screen.cursorY))
-        if let encoded { onInput?(Data(encoded.utf8)) }
+        if let encoded { sendUserInput(Data(encoded.utf8)) }
     }
 }
 

@@ -1026,11 +1026,46 @@ public final class MXZModemPanelController: MXLongTailPanelController {
 
 // MARK: - VNC 视图控制器
 
+/// 将 AppKit 滚动增量累积为 VNC 滚轮步数。AppKit 已按系统“自然滚动”偏好反转 scrollingDelta：
+/// 正 scrollingDeltaY 表示向上滚动（按钮 4），正 scrollingDeltaX 表示向左滚动（按钮 6）。
+/// 返回值 dx/dy 采用 VNCClient.sendWheel 语义：dx>0 向右（按钮 7），dy>0 向上（按钮 4）。
+struct MXVNCScrollAccumulator {
+    static let preciseStepThreshold: CGFloat = 24
+    static let discreteStepThreshold: CGFloat = 1
+    static let maxStepsPerEvent = 8
+
+    private var accumulatorX: CGFloat = 0
+    private var accumulatorY: CGFloat = 0
+
+    mutating func reset() {
+        accumulatorX = 0
+        accumulatorY = 0
+    }
+
+    mutating func consume(scrollingDeltaX: CGFloat, scrollingDeltaY: CGFloat,
+                          hasPreciseDeltas: Bool) -> (dx: Int, dy: Int) {
+        let deltaX = scrollingDeltaX.isFinite ? scrollingDeltaX : 0
+        let deltaY = scrollingDeltaY.isFinite ? scrollingDeltaY : 0
+        let threshold = hasPreciseDeltas ? Self.preciseStepThreshold : Self.discreteStepThreshold
+        accumulatorX += deltaX
+        accumulatorY += deltaY
+        let horizontalSteps = Int(accumulatorX / threshold)
+        let verticalSteps = Int(accumulatorY / threshold)
+        accumulatorX -= CGFloat(horizontalSteps) * threshold
+        accumulatorY -= CGFloat(verticalSteps) * threshold
+        let dx = max(-Self.maxStepsPerEvent, min(Self.maxStepsPerEvent, -horizontalSteps))
+        let dy = max(-Self.maxStepsPerEvent, min(Self.maxStepsPerEvent, verticalSteps))
+        return (dx, dy)
+    }
+}
+
 private final class MXVNCFrameView: NSView {
     var image: CGImage?
     var onPointer: ((Int, Int, UInt8) -> Void)?
+    var onWheel: ((Int, Int) -> Void)?
     var onKey: ((UInt32, Bool) -> Void)?
     var onModifiers: ((UInt32, Bool) -> Void)?
+    private var scrollAccumulator = MXVNCScrollAccumulator()
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -1078,6 +1113,18 @@ private final class MXVNCFrameView: NSView {
     override func otherMouseDown(with event: NSEvent) { sendPointer(event, buttons: 2) }
     override func otherMouseUp(with event: NSEvent) { sendPointer(event, buttons: 0) }
     override func otherMouseDragged(with event: NSEvent) { sendPointer(event, buttons: 2) }
+
+    override func scrollWheel(with event: NSEvent) {
+        if event.phase == .began || event.phase == .cancelled { scrollAccumulator.reset() }
+        guard let (x, y) = framePoint(for: event) else { return }
+        // 滚轮事件同样更新远端指针位置，随后 sendWheel 在该坐标发送按下/释放对。
+        onPointer?(x, y, 0)
+        let steps = scrollAccumulator.consume(scrollingDeltaX: event.scrollingDeltaX,
+                                              scrollingDeltaY: event.scrollingDeltaY,
+                                              hasPreciseDeltas: event.hasPreciseScrollingDeltas)
+        if steps.dx != 0 || steps.dy != 0 { onWheel?(steps.dx, steps.dy) }
+        if event.phase == .ended || event.phase == .cancelled { scrollAccumulator.reset() }
+    }
 
     private func keysym(for event: NSEvent) -> UInt32? {
         switch event.keyCode {
@@ -1214,11 +1261,15 @@ public final class MXVNCViewController: NSViewController {
             do { try self?.client.sendKey(keysym, down: down) }
             catch { self?.setStatus("修饰键发送失败：\(error.localizedDescription)") }
         }
+        frameView.onWheel = { [weak self] dx, dy in
+            do { try self?.client.sendWheel(dx: dx, dy: dy) }
+            catch { self?.setStatus("滚轮发送失败：\(error.localizedDescription)") }
+        }
     }
 
     override public func viewDidLoad() {
         super.viewDidLoad()
-        statusLabel.stringValue = "仅支持 Raw（编码 0）帧与点击/按键；Tight/ZRLE/Hextile 等高级编码未支持"
+        statusLabel.stringValue = "正在连接 VNC 服务器…（支持 Tight/ZRLE/Hextile/CopyRect/Raw 与滚轮）"
         start()
     }
 
@@ -1238,7 +1289,7 @@ public final class MXVNCViewController: NSViewController {
             do {
                 let name = try clientBox.client.connect()
                 DispatchQueue.main.async {
-                    self.setStatus("已连接 \(name) · 仅 Raw 帧；Tight/ZRLE/Hextile 等高级编码未支持")
+                    self.setStatus("已连接 \(name) · 支持 Tight/ZRLE/Hextile/CopyRect/Raw 与滚轮")
                 }
                 while true {
                     let frame = try clientBox.client.nextFrame()

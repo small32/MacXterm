@@ -143,47 +143,91 @@ public final class SSHConnection {
     private func makeUserAuthDelegate() throws -> NIOSSHClientUserAuthenticationDelegate {
         switch config.authMethod {
         case .password(let password):
-            return SingleOfferAuthDelegate(config: config, offer: .password(.init(password: password)))
+            return SingleOfferAuthDelegate(config: config, offers: [.password(.init(password: password))])
         case .privateKey(let path, let passphrase):
             let parsed = try OpenSSHKey.parse(path: path, passphrase: passphrase)
             if let key = parsed.privateKey {
-                return SingleOfferAuthDelegate(config: config, offer: .privateKey(.init(privateKey: key)))
+                return SingleOfferAuthDelegate(config: config, offers: [.privateKey(.init(privateKey: key))])
             }
-            // NIOSSH 0.15 的 NIOSSHPrivateKey 只接受 Ed25519/ECDSA，且不暴露会话标识，
-            // 无法在连接层完成 RSA 签名；解析与签名本身由 OpenSSHKey 提供。
-            if parsed.rsaKey != nil {
-                throw SSHError.unsupported("RSA 私钥已解析，但当前 NIOSSH 不暴露自定义签名入口，暂无法用于 SSH 认证")
+            if let rsaKey = parsed.rsaKey {
+                return SingleOfferAuthDelegate(config: config, offers: Self.rsaAuthOffers(rsaKey))
             }
             throw SSHError.keyLoadFailed("无法构造私钥签名器")
         case .sshAgent:
-            // 同上：agent 可列出密钥并签名，但 NIOSSH 只接受内置 NIOSSHPrivateKey 签名。
-            throw SSHError.unsupported("ssh-agent 客户端可用，但当前 NIOSSH 不支持外部签名器接入认证")
+            let client = SSHAgentClient()
+            guard client.isAvailable else {
+                throw SSHError.authenticationFailed("未设置 SSH_AUTH_SOCK，无法使用 ssh-agent 认证")
+            }
+            let keys = try client.listKeys()
+            let offers = Self.agentAuthOffers(client: client, keys: keys)
+            guard !offers.isEmpty else {
+                throw SSHError.authenticationFailed("ssh-agent 中没有可用于公钥认证的密钥")
+            }
+            return SingleOfferAuthDelegate(config: config, offers: offers)
         case .custom:
             throw SSHError.unsupported("需由调用方提供认证方式（password 或 privateKey）")
         }
     }
+
+    /// RSA 私钥经 vendored NIOSSH 的自定义签名入口接入：公钥 blob 固定为 ssh-rsa 线格式，
+    /// userauth 算法名按 rsa-sha2-512 → rsa-sha2-256 → ssh-rsa 依次尝试，签名由 Security 框架完成。
+    static func rsaAuthOffers(_ rsaKey: SSHRSAPrivateKey) -> [NIOSSHUserAuthenticationOffer.Offer] {
+        ["rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"].map { algorithm in
+            let privateKey = NIOSSHPrivateKey(publicKeyBlob: rsaKey.publicKeyBlob, algorithm: algorithm) { payload in
+                try rsaKey.signature(for: payload, algorithm: algorithm)
+            }
+            return .privateKey(.init(privateKey: privateKey))
+        }
+    }
+
+    /// ssh-agent 公钥经同一自定义签名入口接入：NIOSSH 提供待签名的 userauth 原始载荷，
+    /// agent 按算法对应的 SIGN_REQUEST 标志完成哈希与签名并返回完整 SSH 签名 blob。
+    static func agentAuthOffers(client: SSHAgentClient, keys: [SSHAgentClient.AgentKey]) -> [NIOSSHUserAuthenticationOffer.Offer] {
+        var offers: [NIOSSHUserAuthenticationOffer.Offer] = []
+        for key in keys {
+            let algorithms: [String]
+            switch key.algorithm {
+            case "ssh-rsa":
+                algorithms = ["rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"]
+            case "ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521":
+                algorithms = [key.algorithm]
+            default:
+                // 证书、FIDO/安全密钥等其他类型暂不接入；保留给其他认证方式处理。
+                continue
+            }
+            for algorithm in algorithms {
+                let blob = key.blob
+                let privateKey = NIOSSHPrivateKey(publicKeyBlob: blob, algorithm: algorithm) { payload in
+                    try client.sign(blob: blob, data: payload, algorithm: algorithm)
+                }
+                offers.append(.privateKey(.init(privateKey: privateKey)))
+            }
+        }
+        return offers
+    }
 }
 
-/// 单次提供认证凭据的委托：按密码/私钥顺序尝试一次，失败则让握手失败。
+/// 依次提供认证凭据的委托：每个 offer 只尝试一次，服务器拒绝后继续下一个候选，
+/// 全部用尽（或服务器不支持对应认证方式）则让握手失败。
 final class SingleOfferAuthDelegate: NIOSSHClientUserAuthenticationDelegate, @unchecked Sendable {
     private let username: String
-    private let offer: NIOSSHUserAuthenticationOffer.Offer
-    private var used = false
+    private let offers: [NIOSSHUserAuthenticationOffer.Offer]
+    private var nextIndex = 0
 
-    init(config: SSHConfig, offer: NIOSSHUserAuthenticationOffer.Offer) {
+    init(config: SSHConfig, offers: [NIOSSHUserAuthenticationOffer.Offer]) {
         self.username = config.user
-        self.offer = offer
+        self.offers = offers
     }
 
     func nextAuthenticationType(
         availableMethods: NIOSSHAvailableUserAuthenticationMethods,
         nextChallengePromise: EventLoopPromise<NIOSSHUserAuthenticationOffer?>
     ) {
-        guard !used else {
+        guard nextIndex < offers.count else {
             nextChallengePromise.succeed(nil)
             return
         }
-        used = true
+        let offer = offers[nextIndex]
         switch offer {
         case .password:
             guard availableMethods.contains(.password) else {
@@ -198,6 +242,7 @@ final class SingleOfferAuthDelegate: NIOSSHClientUserAuthenticationDelegate, @un
         default:
             break
         }
+        nextIndex += 1
         nextChallengePromise.succeed(
             NIOSSHUserAuthenticationOffer(username: username, serviceName: "", offer: offer)
         )
