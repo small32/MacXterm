@@ -23,6 +23,35 @@ final class SerialTests: XCTestCase {
         }
     }
 
+    func testWriteAllWritesFullFrameUnderBackpressure() throws {
+        var master: Int32 = -1
+        var slave: Int32 = -1
+        var name = [CChar](repeating: 0, count: 1024)
+        guard openpty(&master, &slave, &name, nil, nil) == 0 else { return XCTFail("openpty failed") }
+        defer { Darwin.close(master); Darwin.close(slave) }
+        let path = String(cString: name)
+        let port = try SerialPort(path: path, onOutput: { _ in })
+        defer { port.close() }
+        let payload = Data((0..<131_072).map { UInt8(truncatingIfNeeded: ($0 &* 23) &+ 1) })
+        let done = DispatchSemaphore(value: 0)
+        var collected = Data()
+        let reader = DispatchQueue(label: "serial.test.reader")
+        reader.async {
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while collected.count < payload.count {
+                var pfd = pollfd(fd: master, events: Int16(POLLIN), revents: 0)
+                guard poll(&pfd, 1, 3000) == 1 else { break }
+                let n = Darwin.read(master, &buffer, buffer.count)
+                guard n > 0 else { break }
+                collected.append(contentsOf: buffer.prefix(n))
+            }
+            done.signal()
+        }
+        XCTAssertTrue(port.writeAll(payload, timeout: 8), "writeAll 应在 EAGAIN 背压下写满整帧")
+        XCTAssertEqual(done.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(collected, payload)
+    }
+
     func testPseudoTerminalDuplexAndClose() throws {
         var master: Int32 = -1
         var slave: Int32 = -1

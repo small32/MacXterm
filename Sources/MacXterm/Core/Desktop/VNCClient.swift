@@ -104,6 +104,7 @@ public final class VNCClient {
         }
         let password = tlsPassword
         tlsPassword = nil
+        var bannerReceived = false
         do {
             let banner = Data("RFB 003.008\n".utf8)
             let first = try read(12)
@@ -113,6 +114,7 @@ public final class VNCClient {
                 if encrypted && pending.isEmpty { throw DesktopError.tlsFailed }
                 throw DesktopError.unsupportedProtocol
             }
+            bannerReceived = true
             try write(Array(banner))
             let count = Int(try number(UInt8.self))
             guard count > 0 else { throw DesktopError.rejected }
@@ -150,6 +152,9 @@ public final class VNCClient {
             return name
         } catch {
             close()
+            // 仅当 TLS-first 握手尚未读到 RFB banner 时把断连/重置视为 TLS 失败；
+            // 已读到 banner 后的关闭是普通连接断开，不应误报 TLS 错误。
+            if encrypted, !bannerReceived, (error as? DesktopError) == .closed { throw DesktopError.tlsFailed }
             throw error
         }
     }
@@ -302,7 +307,13 @@ public final class VNCClient {
             return try lock.withLock {
                 if error == .posix(.ECANCELED) { throw DesktopError.closed }
                 if case .tls? = error { throw DesktopError.tlsFailed }
-                if let error { throw error }
+                if let error {
+                    // 对端正常关闭、重置或管道断开都视为连接已关闭，避免把 POSIX 错误码泄漏给调用方。
+                    if case .posix(let code) = error, code == .ECONNRESET || code == .EPIPE || code == .ENOTCONN {
+                        throw DesktopError.closed
+                    }
+                    throw error
+                }
                 return data ?? Data()
             }
         }

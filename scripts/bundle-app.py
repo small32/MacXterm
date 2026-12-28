@@ -183,6 +183,8 @@ def main():
             parser.error(f"找不到 MacXterm 可执行文件：{args.executable}")
         (app / "Contents/MacOS").mkdir(parents=True, exist_ok=True)
         resources.mkdir(parents=True, exist_ok=True)
+        icon = Path(__file__).resolve().parents[1] / "Artwork/MacXterm.icns"
+        shutil.copy2(icon, resources / icon.name)
         shutil.copy2(args.executable, app / "Contents/MacOS/MacXterm")
         with (app / "Contents/Info.plist").open("wb") as f:
             plistlib.dump({
@@ -190,6 +192,7 @@ def main():
                 "CFBundleName": "MacXterm",
                 "CFBundleDisplayName": "MacXterm",
                 "CFBundleExecutable": "MacXterm",
+                "CFBundleIconFile": icon.name,
                 "CFBundlePackageType": "APPL",
                 "LSMinimumSystemVersion": "13.0",
                 "NSHighResolutionCapable": True,

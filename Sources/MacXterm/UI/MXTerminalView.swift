@@ -10,12 +10,16 @@ public final class MXTerminalView: NSView {
     public private(set) var selectedText: String = ""
     public private(set) var zModemStatusText: String?
     public private(set) var zModemLastReceivedFiles: [URL] = []
-    /// 最近的进度快照文本（如 "↗6 字节 ↙12 字节"）与累计字节数，可在传输中或结束后观察。
+    /// 以主传输文件为中心的进度文本（接收为本地已接收字节/文件名，发送为本地已发送字节/文件大小）。
     public private(set) var zModemProgressText: String?
     public private(set) var zModemBytesSent: Int = 0
     public private(set) var zModemBytesReceived: Int = 0
+    /// 当前或最近一次传输的展示快照：方向、文件、已传字节、期望大小、状态，供状态栏与完成提示使用。
+    public private(set) var zModemSummary: ZModemTransferSummary?
     public var isZModemTransferActive: Bool { activeZModem != nil }
     public var isZModemTailFiltering: Bool { zModemRouter.isFilteringTail }
+    /// 等待用户确认的远端发送请求（未启动引擎、未写入任何数据）；确认后由宿主授权并调用 `approvePendingZModemSend`。
+    public private(set) var pendingZModemSendRequest: ZModemSendRequest?
     var zModemConfiguration = ZModemAutoConfiguration()
     /// 尾包过滤窗与时钟可注入，便于确定性地测试跨块与超时行为。
     var zModemTailTiming = ZModemTailTiming.default
@@ -30,12 +34,34 @@ public final class MXTerminalView: NSView {
         let id: UInt64
         let direction: ZModemDirection
         let session: ZModemAutoSession
+        let fileName: String?
+        let expectedBytes: Int?
+        let destination: String
+
+        func summary(phase: ZModemTransferPhase, transferred: Int) -> ZModemTransferSummary {
+            ZModemTransferSummary(direction: direction, fileName: fileName,
+                                  transferredBytes: transferred, expectedBytes: expectedBytes,
+                                  destination: destination, phase: phase)
+        }
     }
+    /// 最近一次已结束传输的文件路径，供“在 Finder 中显示”与完成提示定位。
+    public private(set) var zModemLastCompletedFiles: [URL] = []
     private var activeZModem: ActiveZModem?
     private var zModemInboundScanner = ZModemInboundTerminationScanner()
+    private var zModemKnownOutputPending = ZModemKnownOutputPending()
     private var zModemOutboundGate = ZModemOutboundTailGate(direction: .receive)
     /// 对端 ZFIN 之后到达的入站字节（shell 提示符、可能的迟到尾包/下一轮命令输出）；会话结束时经尾包过滤窗回放。
     private var pendingZModemPostPeerData = Data()
+    /// 仅本窗格的自动发送配置（接收/发送共用）。测试可直接注入 `zModemConfiguration`。
+    var zModemPaneID: UUID?
+    var zModemDestination: () -> String = { "本地终端" }
+    var zModemSendCandidate: (() -> URL?)?
+    var zModemSendAuthorization: (() -> ZModemSendAuthorization?)?
+    var zModemCommitSendAuthorization: ((ZModemSendAuthorization) -> Void)?
+    var zModemRestoreSendAuthorization: ((ZModemSendAuthorization) -> Void)?
+    var zModemConfirmationPresenter: ((ZModemSendRequest) -> Void)?
+    /// 宿主收到用户同意后：写入一次性授权并重放挂起的 B01 引导头（由视图提供）。
+    var zModemOnUserApproval: ((ZModemSendRequest, TimeInterval) -> Void)?
     private var nextZModemID: UInt64 = 0
     private var zModemRouter = ZModemStreamRouter()
     private var lastCols = 0
@@ -166,7 +192,8 @@ public final class MXTerminalView: NSView {
     private func renderTerminal(_ data: Data) {
         // 输出可能滚屏，旧的行号锚点会指向错误内容，直接失效选区。
         clearSelection()
-        screen.feed(data)
+        let cleaned = zModemKnownOutputPending.consume(data)
+        if !cleaned.isEmpty { screen.feed(cleaned) }
         needsDisplay = true
     }
 
@@ -180,35 +207,92 @@ public final class MXTerminalView: NSView {
         zModemInboundScanner.reset()
         zModemOutboundGate = ZModemOutboundTailGate(direction: direction)
         pendingZModemPostPeerData.removeAll(keepingCapacity: false)
+        // 发送方向的展示文件由授权记录提供（真实发送时已消费授权）；旧的静态注入仅用于测试。
+        let sendFile = direction == .send ? zModemConfiguration.pendingSendFile() : nil
+        let sendAuthorization = direction == .send ? zModemSendAuthorization?() : nil
+        let displayFile = sendFile ?? sendAuthorization?.file ?? (direction == .send ? zModemSendCandidate?() : nil)
+        let destination = sendAuthorization?.destination ?? zModemDestination()
+        var configuration = zModemConfiguration
+        configuration.paneID = zModemPaneID
+        configuration.destination = zModemDestination
+        configuration.sendCandidate = zModemSendCandidate
+        configuration.sendAuthorization = zModemSendAuthorization
+        configuration.commitSendAuthorization = zModemCommitSendAuthorization
+        configuration.restoreSendAuthorization = zModemRestoreSendAuthorization
+        pendingZModemSendRequest = nil
         let session = ZModemAutoSession(
             direction: direction,
-            configuration: zModemConfiguration,
+            configuration: configuration,
             onOutput: { [weak self] bytes in self?.forwardZModemOutput(bytes, id: id) },
             onCompletion: { [weak self] outcome in self?.finishZModem(outcome, id: id) },
             onProgress: { [weak self] progress in self?.updateZModemProgress(progress, id: id) }
         )
-        activeZModem = ActiveZModem(id: id, direction: direction, session: session)
+        activeZModem = ActiveZModem(id: id, direction: direction, session: session,
+                                    fileName: displayFile?.lastPathComponent,
+                                    expectedBytes: direction == .send ? Self.fileSize(displayFile) : nil,
+                                    destination: destination)
         zModemLastReceivedFiles = []
+        zModemLastCompletedFiles = []
         zModemBytesSent = 0
         zModemBytesReceived = 0
-        zModemProgressText = Self.progressText(sent: 0, received: 0)
-        updateZModemStatus(direction == .receive ? "ZModem 正在接收…" : "ZModem 正在发送…")
+        let initial = Self.progressText(direction: direction, transferred: 0, expected: direction == .send ? Self.fileSize(displayFile) : nil,
+                                        fileName: displayFile?.lastPathComponent)
+        zModemProgressText = initial
+        let status = direction == .receive ? "ZModem 正在接收…" : "ZModem 正在发送…"
+        updateZModemStatus(status, summary: ZModemTransferSummary(direction: direction, fileName: displayFile?.lastPathComponent,
+                                                                  transferredBytes: 0, expectedBytes: direction == .send ? Self.fileSize(displayFile) : nil,
+                                                                  destination: destination, phase: .active))
         session.enqueueFromPeer(data)
         session.start()
     }
 
-    private static func progressText(sent: Int, received: Int) -> String {
-        "↗\(sent) 字节 ↙\(received) 字节"
+    private static func fileSize(_ url: URL?) -> Int? {
+        guard let url else { return nil }
+        return (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue
+    }
+
+    private static func formatBytes(_ bytes: Int) -> String {
+        if bytes >= 1024 * 1024 {
+            return String(format: "%.1f MB", Double(bytes) / (1024 * 1024))
+        }
+        if bytes >= 1024 {
+            return String(format: "%.1f KB", Double(bytes) / 1024)
+        }
+        return "\(bytes) 字节"
+    }
+
+    /// 只显示主传输方向的数据量：接收为本地已接收字节（文件名来自完成结果），发送为本地已发出字节与已知文件总大小。
+    private static func progressText(direction: ZModemDirection, transferred: Int, expected: Int?, fileName: String?) -> String {
+        let amount: String
+        switch direction {
+        case .receive:
+            amount = "已接收 \(formatBytes(transferred))"
+        case .send:
+            if let expected, expected > 0 {
+                let percent = min(100, Int((Double(transferred) / Double(expected)) * 100))
+                amount = "已发送 \(percent)%（\(formatBytes(transferred)) / \(formatBytes(expected))）"
+            } else {
+                amount = "已发送 \(formatBytes(transferred))"
+            }
+        }
+        if let fileName, !fileName.isEmpty { return "\(fileName) · \(amount)" }
+        return amount
     }
 
     private func updateZModemProgress(_ progress: ZModemProgress, id: UInt64) {
         guard let active = activeZModem, active.id == id else { return }
         zModemBytesSent = progress.bytesSentToPeer
         zModemBytesReceived = progress.bytesReceivedFromPeer
-        let detail = Self.progressText(sent: progress.bytesSentToPeer, received: progress.bytesReceivedFromPeer)
+        let transferred = active.direction == .receive ? progress.bytesReceivedFromPeer : progress.bytesSentToPeer
+        let expected = active.direction == .send ? (progress.expectedBytes ?? active.expectedBytes) : nil
+        let detail = Self.progressText(direction: active.direction, transferred: transferred, expected: expected,
+                                       fileName: active.fileName)
         zModemProgressText = detail
         let verb = active.direction == .receive ? "接收" : "发送"
-        updateZModemStatus("ZModem 正在\(verb)… \(detail)")
+        updateZModemStatus("ZModem 正在\(verb)… \(detail)",
+                           summary: ZModemTransferSummary(direction: active.direction, fileName: active.fileName,
+                                                          transferredBytes: transferred, expectedBytes: expected,
+                                                          destination: active.destination, phase: .active))
     }
 
     private func cancelPendingTransportLoss() {
@@ -232,7 +316,10 @@ public final class MXTerminalView: NSView {
         let mirrored = pendingZModemPostPeerData
         pendingZModemPostPeerData.removeAll(keepingCapacity: false)
         // 协议尾控制（OO/重复 ZFIN/CAN/换行）在镜像里直接丢弃；只把提示符等普通内容交给尾包窗口。
-        let data = ZModemInboundTerminationScanner.trimmingLeadingProtocolTail(mirrored)
+        let cleaned = ZModemInboundTerminationScanner.trimmingLeadingProtocolTail(mirrored)
+        guard !cleaned.isEmpty else { return }
+        let prefix = zModemKnownOutputPending.flush()
+        let data = ZModemKnownOutput.cleaning(prefix + cleaned)
         guard !data.isEmpty else { return }
         handleZModemEvents(zModemRouter.consume(data, at: now))
     }
@@ -252,36 +339,87 @@ public final class MXTerminalView: NSView {
         zModemRouter.beginTailFilter(at: now, timing: zModemTailTiming, context: context)
         replayPendingPostPeerOutput(at: now)
         if zModemRouter.isFilteringTail { scheduleZModemTailExpiry() }
+        let transferred = active.direction == .receive ? zModemBytesReceived : zModemBytesSent
+        let expected = active.direction == .send ? active.expectedBytes : nil
         let status: String
+        var phase: ZModemTransferPhase
         switch outcome {
+        case .needsSendConfirmation(let file, let size):
+            let request = ZModemSendRequest(paneID: paneID, file: file, fileSize: size,
+                                            destination: active.destination)
+            pendingZModemSendRequest = request
+            zModemSummary = ZModemTransferSummary(direction: .send, fileName: file.lastPathComponent,
+                                                  transferredBytes: 0, expectedBytes: size,
+                                                  destination: active.destination, phase: .awaitingConfirmation)
+            updateZModemStatus("ZModem 等待确认发送：\(file.lastPathComponent)")
+            zModemConfirmationPresenter?(request)
+            return
         case .completed(let files):
             if active.direction == .receive {
                 zModemLastReceivedFiles = files
-                status = "ZModem 传输完成：\(files.count) 个文件"
+                zModemLastCompletedFiles = files
+                let name = files.count == 1 ? files[0].lastPathComponent : nil
+                status = files.count == 1
+                    ? "ZModem 接收完成：\(files[0].lastPathComponent)"
+                    : "ZModem 接收完成：\(files.count) 个文件"
+                zModemProgressText = Self.progressText(direction: .receive, transferred: transferred, expected: nil, fileName: name)
+                phase = .completed
             } else {
                 zModemLastReceivedFiles = []
-                status = "ZModem 发送完成"
+                zModemLastCompletedFiles = []
+                status = active.fileName.map { "ZModem 发送完成：\($0)" } ?? "ZModem 发送完成"
+                zModemProgressText = Self.progressText(direction: .send, transferred: transferred, expected: expected, fileName: active.fileName)
+                phase = .completed
             }
         case .cancelled(let reason):
             status = reason.map { "ZModem 已取消：\($0)" } ?? "ZModem 传输已取消"
+            phase = .cancelled
         case .failed(let reason):
             status = "ZModem 传输失败：\(reason)"
+            phase = .failed
         }
-        updateZModemStatus(status)
+        updateZModemStatus(status, summary: ZModemTransferSummary(direction: active.direction, fileName: active.fileName,
+                                                                  transferredBytes: transferred, expectedBytes: expected,
+                                                                  destination: active.destination, phase: phase))
     }
 
-    private func updateZModemStatus(_ text: String) {
+    private func updateZModemStatus(_ text: String, summary: ZModemTransferSummary? = nil) {
         zModemStatusText = text
+        if let summary { zModemSummary = summary }
         needsDisplay = true
         onZModemStatus?(text)
         NotificationCenter.default.post(name: Self.zModemStatusDidChange, object: self, userInfo: ["status": text])
+    }
+
+    /// 用户同意该发送请求后转为一次性授权并重新触发远端 B01 的发送握手（仅限此窗格）。
+    @discardableResult
+    public func approvePendingZModemSend(lifetime: TimeInterval = 300) -> Bool {
+        guard let request = pendingZModemSendRequest, activeZModem == nil else { return false }
+        guard FileManager.default.fileExists(atPath: request.file.path) else {
+            pendingZModemSendRequest = nil
+            updateZModemStatus("ZModem 发送失败：文件已不存在")
+            return false
+        }
+        pendingZModemSendRequest = nil
+        zModemOnUserApproval?(request, lifetime)
+        return true
+    }
+
+    /// 用户拒绝待确认请求：不启动引擎、不发送文件，向远端回写取消序列并恢复终端。
+    public func rejectPendingZModemSend() {
+        guard pendingZModemSendRequest != nil, activeZModem == nil else { return }
+        pendingZModemSendRequest = nil
+        onInput?(ZModemAutoSession.abortSequence)
+        updateZModemStatus("ZModem 已取消：未授权发送文件")
     }
 
     public func clearZModemStatus() {
         guard activeZModem == nil, zModemStatusText != nil else { return }
         zModemStatusText = nil
         zModemProgressText = nil
+        zModemSummary = nil
         needsDisplay = true
+        NotificationCenter.default.post(name: Self.zModemStatusDidChange, object: self, userInfo: ["status": ""])
     }
 
     /// 取消当前自动传输并退出接管；后续远端字节进入尾包过滤窗，普通输出立即恢复终端渲染。
@@ -297,6 +435,7 @@ public final class MXTerminalView: NSView {
         // 对端已发 ZFIN 说明远端程序结束、tty 可能已回到 shell；此时再发 CAN 会污染输入，只需取消本地引擎。
         if let onInput, !zModemOutboundGate.peerDone { onInput(ZModemAutoSession.abortSequence) }
         active.session.cancel()
+        zModemSummary = active.summary(phase: .cancelled, transferred: active.direction == .receive ? zModemBytesReceived : zModemBytesSent)
         updateZModemStatus("ZModem 传输已取消")
     }
 
@@ -333,6 +472,7 @@ public final class MXTerminalView: NSView {
         if zModemRouter.isFilteringTail { scheduleZModemTailExpiry() }
         if let onInput, !zModemOutboundGate.peerDone { onInput(ZModemAutoSession.abortSequence) }
         active.session.cancel()
+        zModemSummary = active.summary(phase: .cancelled, transferred: active.direction == .receive ? zModemBytesReceived : zModemBytesSent)
         if let reason {
             updateZModemStatus("ZModem 已取消：\(reason)")
         } else {
@@ -450,26 +590,6 @@ public final class MXTerminalView: NSView {
             MXPalette.dark.brightText.withAlphaComponent(0.65).setFill()
             cursor.fill()
         }
-        if let status = zModemStatusText, !status.isEmpty {
-            drawZModemBanner(status)
-        }
-    }
-
-    private func drawZModemBanner(_ text: String) {
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: MXTheme.font(size: 11, weight: .medium),
-            .foregroundColor: MXPalette.dark.brightText
-        ]
-        let textSize = (text as NSString).size(withAttributes: attributes)
-        let width = min(max(0, bounds.width - 16), textSize.width + 20)
-        guard width > 20 else { return }
-        let banner = NSRect(x: max(8, bounds.width - width - 8), y: 6, width: width, height: 22)
-        NSColor.black.withAlphaComponent(0.84).setFill()
-        NSBezierPath(roundedRect: banner, xRadius: 4, yRadius: 4).fill()
-        (text as NSString).draw(with: NSRect(x: banner.minX + 10, y: banner.minY + 5,
-                                             width: banner.width - 20, height: textSize.height),
-                                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-                                attributes: attributes, context: nil)
     }
 
     private func drawSelection(_ selection: SelectionRange, dirtyRect: NSRect,

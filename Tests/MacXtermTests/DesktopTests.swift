@@ -28,7 +28,7 @@ final class DesktopTests: XCTestCase {
         let full: [UInt8] = [0,0,0,1, 0,0,0,0,0,2,0,2, 0,0,0,0,
                              1,2,3,0, 4,5,6,0, 7,8,9,0, 10,11,12,0]
         let patch: [UInt8] = [2, 0,0,0,1, 0,1,0,0,0,1,0,1, 0,0,0,0, 20,21,22,0]
-        let sent = try loopback(serverInit + full + patch, expected: 91) { client in
+        let sent = try loopback(serverInit + full + patch, expected: 95) { client in
             let name = try client.connect()
             XCTAssertEqual(name, "AB")
             let first = try client.nextFrame()
@@ -40,10 +40,11 @@ final class DesktopTests: XCTestCase {
             XCTAssertEqual(Array(first.rgba), [1,2,3,255, 4,5,6,255, 7,8,9,255, 10,11,12,255])
             XCTAssertEqual(Array(second.rgba), [1,2,3,255, 20,21,22,255, 7,8,9,255, 10,11,12,255])
         }
-        XCTAssertEqual(sent, banner + [1, 0,0,0,0,32,24,0,1,0,255,0,255,0,255,0,8,16,0,0,0,
-                                       2,0,0,5, 0,0,0,7, 0,0,0,16, 0,0,0,5, 0,0,0,1, 0,0,0,0,
+        let expectedSent = banner + [1, 0,0,0,0,32,24,0,1,0,255,0,255,0,255,0,8,16,0,0,0,
+                                       2,0,0,6, 0,0,0,7, 255,255,254,252, 0,0,0,16, 0,0,0,5, 0,0,0,1, 0,0,0,0,
                                        3,0,0,0,0,0,0,2,0,2,
-                                       4,1,0,0,0,0,255,13, 5,1,0,1,0,0, 3,1,0,0,0,0,0,2,0,2])
+                                       4,1,0,0,0,0,255,13, 5,1,0,1,0,0, 3,1,0,0,0,0,0,2,0,2]
+        XCTAssertEqual(sent, expectedSent)
     }
 
     func testRefusePasswordOnlyServer() throws {

@@ -6,7 +6,31 @@ import NIOCore
 /// 每次请求在专用后台串行队列执行阻塞的 `SSHAgentClient.sign`，结果经 EventLoopPromise 回到其所属事件循环；
 /// 同一 promise 至多完成一次（成功、失败、超时或连接关闭取消）。event loop 不等待后台结果，签名期间仍可
 /// 调度定时器、读写其他连接数据。串行队列避免多个并发认证同时压向 agent，并让单个卡死的请求不并发扩散。
+/// 给 UI 展示的 agent 签名状态；不含密钥路径、算法细节之外的秘密。
+public enum SSHAgentSignState: Equatable, Sendable {
+    case waiting(keyCount: Int, algorithm: String)
+    case succeeded
+    case failed(reason: String)
+    case cancelled
+
+    public var displayText: String {
+        switch self {
+        case .waiting(let keyCount, let algorithm):
+            return "等待 ssh-agent 签名（\(keyCount) 个候选密钥，\(algorithm)）… 可在连接状态栏取消"
+        case .succeeded:
+            return "ssh-agent 签名完成"
+        case .failed(let reason):
+            return "ssh-agent 签名失败：\(reason)"
+        case .cancelled:
+            return "已取消等待 ssh-agent 签名"
+        }
+    }
+}
+
 final class SSHAgentSigner: @unchecked Sendable {
+    /// 状态回调在主线程发布；连接失效/取消时立即通知 UI 收起等待态。
+    var onStateChange: ((SSHAgentSignState) -> Void)?
+
     /// 单次签名从提交到完成的等待上限（含在串行队列排队的时间）。
     /// 比 agent socket 单次收发超时长、比默认 SSH 握手超时短：慢 agent 仍可成功，卡死的 agent 不会无限等待。
     static let defaultTimeout: TimeInterval = 12
@@ -50,6 +74,7 @@ final class SSHAgentSigner: @unchecked Sendable {
             promise.fail(SSHError.authenticationFailed("SSH 连接已关闭，已取消等待 ssh-agent 签名"))
             return
         }
+        let waitingCount = pending.count + 1
         let timeoutTask = promise.futureResult.eventLoop.scheduleTask(in: .nanoseconds(timeoutNanoseconds)) { [weak self] in
             guard let self else { return }
             self.finish(id, with: .failure(SSHError.timeout))
@@ -58,6 +83,7 @@ final class SSHAgentSigner: @unchecked Sendable {
         let client = self.client
         let queue = self.queue
         lock.unlock()
+        emit(.waiting(keyCount: waitingCount, algorithm: algorithm))
 
         queue.async {
             let outcome: Result<Data, Error>
@@ -82,6 +108,13 @@ final class SSHAgentSigner: @unchecked Sendable {
             entry.timeoutTask.cancel()
             entry.promise.fail(reason)
         }
+        if !entries.isEmpty { emit(.cancelled) }
+    }
+
+    private func emit(_ state: SSHAgentSignState) {
+        guard let onStateChange else { return }
+        if Thread.isMainThread { onStateChange(state) }
+        else { DispatchQueue.main.async { onStateChange(state) } }
     }
 
     /// 原子地取走待完成条目：只有第一个到达的完成者（结果、超时或取消）有权完成 promise。
@@ -95,8 +128,10 @@ final class SSHAgentSigner: @unchecked Sendable {
         entry.timeoutTask.cancel()
         switch outcome {
         case .success(let signature):
+            emit(.succeeded)
             entry.promise.succeed(signature)
         case .failure(let error):
+            emit(.failed(reason: error.localizedDescription))
             entry.promise.fail(error)
         }
     }

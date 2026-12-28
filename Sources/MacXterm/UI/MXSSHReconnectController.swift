@@ -18,6 +18,14 @@ public final class MXSSHReconnectController: @unchecked Sendable {
     public typealias StateHandler = (ConnectionState) -> Void
 
     private let config: SSHConfig
+    /// 发送授权/确认弹窗展示用的目标（user@host:port），不代表跨主机授权。
+    var destinationDisplay: String {
+        var value = ""
+        if !config.user.isEmpty { value += config.user + "@" }
+        value += config.host
+        if config.port != 0 { value += ":\(config.port)" }
+        return value
+    }
     private let hostKeyConfirmation: HostKeyConfirmation
     private let onConnected: ConnectedHandler?
     private let onOutput: OutputHandler?
@@ -88,6 +96,16 @@ public final class MXSSHReconnectController: @unchecked Sendable {
 
     public var state: ConnectionState { manager.state }
     public var lastErrorDescription: String? { manager.lastErrorDescription }
+    /// ssh-agent 等待态回调（主线程）；用于展示可见等待和取消按钮。
+    public var onAgentSigningState: ((SSHAgentSignState) -> Void)? {
+        didSet { lock.lock(); let conn = connection; lock.unlock(); conn?.onAgentSigningState = onAgentSigningState }
+    }
+
+    /// 取消当前连接的 ssh-agent 签名尝试，不终止独立 ssh-agent。
+    public func cancelAgentSigning() {
+        lock.lock(); let conn = connection; lock.unlock()
+        conn?.cancelAgentSigning()
+    }
 
     /// 默认主机密钥确认：主线程弹窗展示 SHA256 指纹，首个按钮「取消」即默认选择。
     public static func defaultHostKeyConfirmation(host: String) -> HostKeyConfirmation {
@@ -168,6 +186,8 @@ public final class MXSSHReconnectController: @unchecked Sendable {
             try await openSystemConnection(gen: gen)
             return
         }
+        // 纯 Swift NIOSSH 不读取 ssh_config；记录状态供状态栏明确告知用户 opt-in 未生效。
+        SSHConfigOptInState.shared.recordPureSwiftSession()
         // SSHConnection.connect / SSHSession.start 为阻塞调用，放到 detached 任务执行。
         try await Task.detached { [weak self] in
             guard let self else { throw SSHError.notConnected }
@@ -188,6 +208,11 @@ public final class MXSSHReconnectController: @unchecked Sendable {
         closeCurrent()
 
         let conn = try SSHConnection(config: config)
+        conn.onAgentSigningState = onAgentSigningState
+        // 在 connect 前登记，确保 agent 等待期间用户点击“取消等待”能找到当前连接的签名器。
+        lock.lock()
+        self.connection = conn
+        lock.unlock()
         do {
             try conn.connect(hostKeyPolicy: hostKeyPolicy(gen: gen))
         } catch {
@@ -213,9 +238,8 @@ public final class MXSSHReconnectController: @unchecked Sendable {
                 self.handleDisconnect("SSH 会话已退出", gen: gen)
             }
         }
-        // 先登记当前连接，避免 shell.start 期间提前触发的 onExit 清理不到新对象。
+        // 登记 shell，避免 shell.start 期间提前触发的 onExit 清理不到新对象。
         lock.lock()
-        self.connection = conn
         self.session = shell
         lock.unlock()
         do {
@@ -244,13 +268,34 @@ public final class MXSSHReconnectController: @unchecked Sendable {
         guard isCurrent(gen) else { throw SSHError.notConnected }
         closeCurrent()
 
-        let hostKeys = try await SystemSSHSupport.fetchHostKeys(config: config)
-        guard isCurrent(gen) else { throw SSHError.notConnected }
-        let approved = confirmSystemHostKeys(hostKeys, gen: gen)
-        guard isCurrent(gen) else { throw SSHError.notConnected }
-        guard approved else { throw SSHError.hostKeyRejected }
+        let material: SystemSSHSupport.SystemSSHHostKeyMaterial
+        if try SystemSSHSupport.resolvedTargetIfOptedIn(config: config) != nil {
+            // 分组确认：跳板机与最终目标分别列出地址与 SHA-256 指纹，避免多跳时混成一段。
+            material = try await SystemSSHSupport.prepareGroupedHostKeys(config: config) { [self] confirmation in
+                let cacheKey = "optin:\(confirmation.flatText)"
+                lock.lock()
+                let cached = approvedFingerprints.contains(cacheKey)
+                lock.unlock()
+                if cached { return true }
+                guard confirmSystemHostKeyDisplay(confirmation.displayText, gen: gen) else { return false }
+                lock.lock(); approvedFingerprints.insert(cacheKey); lock.unlock()
+                return true
+            }
+        } else {
+            let hostKeys = try await SystemSSHSupport.fetchHostKeys(config: config)
+            guard isCurrent(gen) else { throw SSHError.notConnected }
+            guard confirmSystemHostKeys(hostKeys, gen: gen) else { throw SSHError.hostKeyRejected }
+            material = SystemSSHSupport.SystemSSHHostKeyMaterial(
+                entries: [(config.host, config.port, hostKeys)],
+                knownHostsURL: try SystemSSHSupport.makeTemporaryKnownHosts(hostKeys: hostKeys, host: config.host, port: config.port),
+                tempConfigURL: nil, resolved: nil)
+        }
+        guard isCurrent(gen) else {
+            SystemSSHSupport.cleanupHostKeyMaterial(material)
+            throw SSHError.notConnected
+        }
 
-        let shell = try SystemSSHSession(config: config, hostKeys: hostKeys)
+        let shell = try SystemSSHSession(config: config, hostKeys: material.flatKeys, material: material)
         shell.onOutput = { [weak self] data in
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isCurrent(gen) else { return }
@@ -309,6 +354,19 @@ public final class MXSSHReconnectController: @unchecked Sendable {
     }
 
     /// 对 keyscan 返回的整组主机密钥只弹一次确认；全部指纹已缓存时不再弹窗。批准后逐个写入现有指纹缓存。
+    private func confirmSystemHostKeyDisplay(_ display: String, gen: UInt64) -> Bool {
+        guard isCurrent(gen), !display.isEmpty else { return false }
+        let approved: Bool
+        if Thread.isMainThread {
+            approved = hostKeyConfirmation(display)
+        } else {
+            var result = false
+            DispatchQueue.main.sync { result = hostKeyConfirmation(display) }
+            approved = result
+        }
+        return isCurrent(gen) && approved
+    }
+
     private func confirmSystemHostKeys(_ hostKeys: [HostKeyLine], gen: UInt64) -> Bool {
         guard isCurrent(gen), !hostKeys.isEmpty else { return false }
         let cacheKeys = hostKeys.map { "\(config.host):\(config.port):\($0.fingerprint)" }

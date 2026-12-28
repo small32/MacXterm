@@ -19,15 +19,24 @@ final class SystemSSHSftpTransport: @unchecked Sendable {
     private var failure: Error?
     private var diagnostics = Data()
     private var knownHostsURL: URL?
+    private var tempConfigURL: URL?
     private var askpassCleanup: (() -> Void)?
 
-    init(config: SSHConfig, hostKeys: [HostKeyLine]) throws {
+    init(config: SSHConfig, hostKeys: [HostKeyLine],
+         material: SystemSSHSupport.SystemSSHHostKeyMaterial? = nil) throws {
         guard let plan = SystemSSHSupport.systemSSHAuthentication(for: config.authMethod) else {
             throw SSHError.invalidConfig("该认证方式不使用系统 SSH")
         }
         try SystemSSHSupport.validateConfig(config)
-        guard !hostKeys.isEmpty else { throw SSHError.hostKeyRejected }
-        let knownHosts = try SystemSSHSupport.makeTemporaryKnownHosts(hostKeys: hostKeys, host: config.host, port: config.port)
+        let effectiveKeys = material?.flatKeys ?? hostKeys
+        guard !effectiveKeys.isEmpty else { throw SSHError.hostKeyRejected }
+        let knownHosts: URL
+        if let material {
+            knownHosts = material.knownHostsURL
+            tempConfigURL = material.tempConfigURL
+        } else {
+            knownHosts = try SystemSSHSupport.makeTemporaryKnownHosts(hostKeys: effectiveKeys, host: config.host, port: config.port)
+        }
         knownHostsURL = knownHosts
         var environment = SystemSSHSupport.makeLaunchEnvironment(config: config, plan: plan)
         if case .agent = plan, environment["SSH_AUTH_SOCK"] == nil {
@@ -46,7 +55,8 @@ final class SystemSSHSftpTransport: @unchecked Sendable {
         }
         let arguments: [String]
         do {
-            arguments = try SystemSSHSupport.makeSFTPArguments(config: config, knownHostsURL: knownHosts, plan: plan)
+            arguments = try SystemSSHSupport.makeSFTPArguments(config: config, knownHostsURL: knownHosts, plan: plan,
+                                                               resolved: material?.resolved, configFileURL: material?.tempConfigURL)
         } catch {
             cleanupResources()
             throw error
@@ -273,6 +283,7 @@ final class SystemSSHSftpTransport: @unchecked Sendable {
         lock.lock()
         let known = knownHostsURL
         knownHostsURL = nil
+        if let url = tempConfigURL { SSHConfigWhitelist.removeTemporaryConfig(url); tempConfigURL = nil }
         let askpass = askpassCleanup
         askpassCleanup = nil
         lock.unlock()

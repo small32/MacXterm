@@ -178,7 +178,7 @@ final class ConnectionManagerTests: XCTestCase {
         )
         manager.onStateChange { st in states.append("\(st)") }
         manager.start()
-        let connected = await waitUntil { manager.state == .connected }
+        let connected = await waitUntil { manager.state == .connected && states.snapshot().count >= 6 && sleeps.snapshot().count >= 2 }
         XCTAssertTrue(connected)
         XCTAssertEqual(attempts.snapshot(), [1, 2, 3])
         XCTAssertEqual(sleeps.snapshot(), [1.0, 2.0])

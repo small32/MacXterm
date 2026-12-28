@@ -1,7 +1,7 @@
 import Foundation
 
 /// 远端引导头决定的本地方向：B00 让本地 rz 接收，B01 让本地 sz 发送。
-enum ZModemDirection: Equatable, Sendable {
+public enum ZModemDirection: Equatable, Sendable {
     case receive
     case send
 }

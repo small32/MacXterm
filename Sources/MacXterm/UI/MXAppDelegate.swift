@@ -1,13 +1,19 @@
 import AppKit
 
 @MainActor
-public final class MXAppDelegate: NSObject, NSApplicationDelegate {
+public final class MXAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let recentTransfersMenu = NSMenu(title: "最近传输")
     private var windowController: MXMainWindowController?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         let controller = MXMainWindowController()
         windowController = controller
         controller.showWindow(nil)
+        // The bundle .icns gives Finder a valid icon; use the full-bleed Artwork asset for the running Dock/About icon (no system surround).
+        if let iconURL = Bundle.module.url(forResource: "appicon", withExtension: "png", subdirectory: "Assets"),
+           let icon = NSImage(contentsOf: iconURL) {
+            NSApp.applicationIconImage = icon
+        }
         NSApp.activate(ignoringOtherApps: true)
         buildMenu()
     }
@@ -68,15 +74,67 @@ public final class MXAppDelegate: NSObject, NSApplicationDelegate {
             ("立即重连 SSH", #selector(MXMainWindowController.retrySSHAction), "", cmd),
             ("停止自动重连", #selector(MXMainWindowController.stopSSHAction), "", cmd)
         ])
-        addMenu("工具", [
-            ("宏录制与回放", #selector(MXMainWindowController.showMacroAction), "m", cmd),
-            ("SSH 转发", #selector(MXMainWindowController.showForwardingAction), "", cmd),
-            ("串口终端", #selector(MXMainWindowController.showSerialAction), "", cmd),
-            ("ZModem 传输", #selector(MXMainWindowController.showZModemAction), "", cmd)
-        ])
+        let recentItem = NSMenuItem()
+        recentItem.title = "最近传输"
+        recentItem.submenu = recentTransfersMenu
+        recentTransfersMenu.delegate = self
+        let tools = NSMenu(title: "工具")
+        tools.addItem(entry("宏录制与回放", #selector(MXMainWindowController.showMacroAction), "m", cmd))
+        tools.addItem(entry("SSH 转发", #selector(MXMainWindowController.showForwardingAction), "", cmd))
+        tools.addItem(entry("串口终端", #selector(MXMainWindowController.showSerialAction), "", cmd))
+        tools.addItem(entry("ZModem 传输", #selector(MXMainWindowController.showZModemAction), "", cmd))
+        tools.addItem(NSMenuItem.separator())
+        tools.addItem(recentItem)
+        let toolsMenuItem = NSMenuItem()
+        toolsMenuItem.title = "工具"
+        toolsMenuItem.submenu = tools
+        main.addItem(toolsMenuItem)
         addMenu("帮助", [
             ("关于 MacXterm", #selector(MXMainWindowController.showAbout), "", cmd)
         ])
         NSApp.mainMenu = main
+    }
+
+    public func menuWillOpen(_ menu: NSMenu) {
+        guard menu === recentTransfersMenu else { return }
+        menu.removeAllItems()
+        let records = Array(MXTransferHistory.shared.records.prefix(10))
+        if records.isEmpty {
+            let empty = NSMenuItem(title: "暂无传输记录", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+            return
+        }
+        for record in records {
+            let item = NSMenuItem(title: record.menuTitle, action: nil, keyEquivalent: "")
+            let sub = NSMenu(title: record.fileName ?? "传输")
+            if record.canReveal {
+                let reveal = NSMenuItem(title: "在 Finder 中显示", action: #selector(MXMainWindowController.revealRecentTransfer(_:)), keyEquivalent: "")
+                reveal.target = windowController
+                reveal.representedObject = record.id
+                sub.addItem(reveal)
+            }
+            if record.canRetrySend {
+                let retry = NSMenuItem(title: "重试发送", action: #selector(MXMainWindowController.retryRecentTransfer(_:)), keyEquivalent: "")
+                retry.target = windowController
+                retry.representedObject = record.id
+                sub.addItem(retry)
+            }
+            if sub.items.isEmpty {
+                let info = NSMenuItem(title: "无可用操作", action: nil, keyEquivalent: "")
+                info.isEnabled = false
+                sub.addItem(info)
+            }
+            item.submenu = sub
+            menu.addItem(item)
+        }
+        menu.addItem(NSMenuItem.separator())
+        let clear = NSMenuItem(title: "清空记录", action: #selector(clearRecentTransfers), keyEquivalent: "")
+        clear.target = self
+        menu.addItem(clear)
+    }
+
+    @objc private func clearRecentTransfers() {
+        MXTransferHistory.shared.clear()
     }
 }

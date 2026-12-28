@@ -62,6 +62,33 @@ final class ZModemTailPolicyTests: XCTestCase {
         XCTAssertTrue(noisy.closed)
     }
 
+    func testOutboundReceiveGateDropsEveryPrefixBeforeFirstZFIN() {
+        let cases: [(String, Data)] = [
+            ("OO", Data("OO".utf8)),
+            ("CRLF", Data([0x0D, 0x0A])),
+            ("CAN", Data(repeating: 0x18, count: 10)),
+            ("半帧", Data("**".utf8) + Data([0x18, 0x42, 0x30, 0x38, 0x30])),
+            ("裸hex", Data("**0800000000022d".utf8)),
+            ("纯噪声", Data(repeating: 0x41, count: 5)),
+        ]
+        for (name, prefix) in cases {
+            for suffix in [zltZFIN, zltZFIN + zltZFIN + zltOO] {
+                var gate = ZModemOutboundTailGate(direction: .receive)
+                gate.markPeerDone()
+                let burst = prefix + suffix
+                var output = Data()
+                for byte in burst { output.append(gate.consume(Data([byte]))) }
+                XCTAssertEqual(output, zltZFIN, "接收闸门遇到前缀 \(name) 时只能放行首个完整 ZFIN 帧")
+                XCTAssertTrue(gate.closed)
+                XCTAssertEqual(gate.consume(zltZFIN + zltOO), Data(), "关闭后不得再泄漏尾帧")
+            }
+        }
+        // 完整前缀 + ZFIN 一次到达也仅返回帧本身。
+        var combined = ZModemOutboundTailGate(direction: .receive)
+        combined.markPeerDone()
+        XCTAssertEqual(combined.consume(Data("OO".utf8) + zltZFIN + zltOO), zltZFIN)
+    }
+
     func testOutboundSendGateForwardsSingleOverAndOutOnly() {
         var gate = ZModemOutboundTailGate(direction: .send)
         let data = Data("binary file payload OO inside ZDATA".utf8)
@@ -254,7 +281,6 @@ final class ZModemLocalTerminalTests: XCTestCase {
     func testRealLocalPtyCollisionFailureRestoresPromptAndKeepsHistoryClean() async throws {
         let setup = try makeSetup(tag: "collision", payloadBytes: 220_000)
         defer { try? FileManager.default.removeItem(at: setup.root) }
-        let fm = FileManager.default
         let existing = setup.receivedDir.appendingPathComponent("payload.bin")
         let sentinel = Data("ORIGINAL-MUST-NOT-BE-OVERWRITTEN".utf8)
         try sentinel.write(to: existing)
@@ -360,5 +386,141 @@ final class ZModemLocalTerminalTests: XCTestCase {
         XCTAssertFalse(setup.historyText.contains("**0800"), "历史不应包含协议尾包")
         XCTAssertTrue(engineOutputAfterCompletion.isEmpty, "完成后的迟到引擎输出不得再写入 PTY")
         XCTAssertEqual(try Data(contentsOf: target), try Data(contentsOf: setup.payload))
+    }
+}
+
+
+final class ZModemSerialBridgeTests: XCTestCase {
+    private func realTools() throws -> URL {
+        guard let bin = ProcessInfo.processInfo.environment["LRZSZ_TEST_BIN"], !bin.isEmpty,
+              FileManager.default.isExecutableFile(atPath: bin + "/sz"),
+              FileManager.default.isExecutableFile(atPath: bin + "/rz") else {
+            throw XCTSkip("设置 LRZSZ_TEST_BIN 后运行真实 lrzsz 串口桥测试")
+        }
+        return URL(fileURLWithPath: bin)
+    }
+
+    private func waitUntil(_ timeout: TimeInterval = 15, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        return condition()
+    }
+
+    func testSerialBridgeAutoReceivesRealLrzszWithoutRenderingBinary() async throws {
+        let bin = try realTools()
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("zserial-" + UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let received = root.appendingPathComponent("recv")
+        try fm.createDirectory(at: received, withIntermediateDirectories: false)
+        let payload = root.appendingPathComponent("payload.bin")
+        let bytes = Data((0..<200_000).map { UInt8(truncatingIfNeeded: ($0 &* 17) &+ 3) })
+        try bytes.write(to: payload)
+
+        let pty = PtySession()
+        var terminalText = Data()
+        var statuses: [String] = []
+        var config = ZModemAutoConfiguration()
+        config.receiveDirectory = { received }
+        var env = ProcessInfo.processInfo.environment
+        env["MACXTERM_LRZSZ_BIN"] = bin.path
+        config.makeEngine = { try ZModemTransfer($0, environment: env) }
+        let bridge = ZModemSerialBridge(
+            writeToSerial: { data in pty.write(data: data); return true },
+            onTerminal: { terminalText.append($0) },
+            onStatus: { statuses.append($0) },
+            configuration: config
+        )
+        pty.onOutput = { data in bridge.accept(data) }
+        XCTAssertTrue(pty.start(command: "/bin/sh"))
+        pty.write(data: Data("cd \(root.path) && \(bin.path)/sz payload.bin\n".utf8))
+        let target = received.appendingPathComponent("payload.bin")
+        XCTAssertTrue(waitUntil { (try? Data(contentsOf: target)) == bytes && statuses.contains { $0.contains("接收完成") } })
+        XCTAssertTrue(waitUntil { bridge.isFilteringTail == false })
+        bridge.expireTailIfNeeded()
+        XCTAssertFalse(String(decoding: terminalText, as: UTF8.self).contains("**080"), "二进制尾包不得进入串口文本区")
+        pty.terminate()
+    }
+
+    private final class ZModemSerialHangingEngine: ZModemEngine, @unchecked Sendable {
+        private let done = DispatchSemaphore(value: 0)
+        func writeFromPeer(_ data: Data) throws {}
+        func readForPeer() throws -> Data? {
+            // 模拟低速串口挂起：阻塞直到取消，避免依赖外部 lrzsz 二进制版本。
+            done.wait()
+            return nil
+        }
+        func cancel() { done.signal() }
+        func finish() throws -> [URL] { [] }
+    }
+
+    func testSerialBridgeCancelWritesFullAbortSequenceToSerial() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("zserial-cancel-" + UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let captured = root.appendingPathComponent("captured.bin")
+        let pty = PtySession()
+        var config = ZModemAutoConfiguration()
+        config.makeEngine = { _ in ZModemSerialHangingEngine() }
+        let bridge = ZModemSerialBridge(
+            writeToSerial: { data in pty.write(data: data); return true },
+            onTerminal: { _ in },
+            onStatus: { _ in },
+            configuration: config
+        )
+        pty.onOutput = { data in bridge.accept(data) }
+        XCTAssertTrue(pty.start(command: "/bin/sh"))
+        // 子进程进入 raw 模式后读取恰好 10 字节取消序列写入文件。
+        pty.write(data: Data("stty raw -echo; dd bs=10 count=1 of=\(captured.path) 2>/dev/null; echo CAPTURED_DONE\n".utf8))
+        try await Task.sleep(nanoseconds: 350_000_000)
+        bridge.accept(Data(ZModemStreamRouter.headerPrefix + [0x30]))
+        XCTAssertTrue(waitUntil { bridge.isTransferActive }, "接收引导头应启动串口 ZModem 会话")
+        bridge.cancel()
+        XCTAssertTrue(waitUntil { (try? Data(contentsOf: captured)) == ZModemAutoSession.abortSequence },
+                      "取消必须把完整 10×CAN 写入串口，不能因部分写丢失")
+        XCTAssertFalse(bridge.isTransferActive)
+        if let pid = pty.processIdentifier { kill(pid, SIGKILL) }
+    }
+
+    func testSerialBridgeAutoSendsRealLrzszWithAuthorizedFile() async throws {
+        let bin = try realTools()
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("zserial-send-" + UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appendingPathComponent("upload.bin")
+        let bytes = Data((0..<120_000).map { UInt8(truncatingIfNeeded: ($0 &* 11) &+ 5) })
+        try bytes.write(to: source)
+        let pane = UUID()
+        ZModemSendSourceStore.shared.clear()
+        ZModemSendSourceStore.shared.authorize(paneID: pane, file: source, destination: "串口")
+
+        let pty = PtySession()
+        var statuses: [String] = []
+        var config = ZModemAutoConfiguration()
+        config.sendAuthorization = { ZModemSendSourceStore.shared.authorization(for: pane) }
+        config.commitSendAuthorization = { ZModemSendSourceStore.shared.consumeAuthorization($0) }
+        config.restoreSendAuthorization = { ZModemSendSourceStore.shared.restoreAuthorization($0) }
+        var env = ProcessInfo.processInfo.environment
+        env["MACXTERM_LRZSZ_BIN"] = bin.path
+        config.makeEngine = { try ZModemTransfer($0, environment: env) }
+        let bridge = ZModemSerialBridge(
+            writeToSerial: { data in pty.write(data: data); return true },
+            onTerminal: { _ in },
+            onStatus: { statuses.append($0) },
+            configuration: config
+        )
+        pty.onOutput = { data in bridge.accept(data) }
+        XCTAssertTrue(pty.start(command: "/bin/sh"))
+        pty.write(data: Data("cd \(root.path) && \(bin.path)/rz\n".utf8))
+        let target = root.appendingPathComponent("upload.bin")
+        XCTAssertTrue(waitUntil { (try? Data(contentsOf: target)) == bytes && statuses.contains { $0.contains("发送完成") } })
+        XCTAssertNil(ZModemSendSourceStore.shared.authorization(for: pane))
+        pty.terminate()
     }
 }

@@ -123,7 +123,7 @@ public enum OpenSSHKey {
             throw SSHError.keyLoadFailed("不支持的私钥密钥派生方式: \(kdfName)")
         }
         guard let cipher = OpenSSHBcrypt.Cipher(name: cipherName) else {
-            // chacha20-poly1305@openssh.com、aes*-gcm@openssh.com、3des-cbc 等仍未实现，保留系统 ssh 回退。
+            // 仅 chacha20-poly1305@openssh.com 仍未实现，保留系统 ssh 回退；3des-cbc 与 aes*-gcm 已纯 Swift 支持。
             throw SSHError.keyLoadFailed("暂不支持解密该 bcrypt 加密私钥的加密算法: \(cipherName)（当前支持 \(OpenSSHBcrypt.Cipher.supportedNames)）")
         }
         guard let passphrase, !passphrase.isEmpty else {
@@ -138,8 +138,16 @@ public enum OpenSSHKey {
             throw SSHError.keyLoadFailed("bcrypt 私钥 rounds 过大（\(rounds)）")
         }
         // cipher 名决定 KDF 输出长度（key + 16 字节 iv）与 AES 模式；口令只用于内存中的 bcrypt 派生。
+        // AEAD cipher 的 16 字节 tag 位于 encrypted 字符串之后，不属于 length 前缀；需显式读取并附到密文末尾。
+        var payloadCiphertext = privateBlock
+        if cipher.usesGCM {
+            guard let tag = reader.readBytes(count: 16) else {
+                throw SSHError.keyLoadFailed("AES-GCM 私钥缺少认证 tag")
+            }
+            payloadCiphertext.append(contentsOf: tag)
+        }
         let decrypted = try OpenSSHBcrypt.decryptPrivateKeyBlock(
-            ciphertext: privateBlock, passphrase: passphrase, salt: salt, rounds: Int(rounds), cipher: cipher)
+            ciphertext: payloadCiphertext, passphrase: passphrase, salt: salt, rounds: Int(rounds), cipher: cipher)
         return try parsePrivateBlock(decrypted, wasEncrypted: true)
     }
 

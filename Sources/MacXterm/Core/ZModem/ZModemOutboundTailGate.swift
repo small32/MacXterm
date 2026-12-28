@@ -132,9 +132,9 @@ struct ZModemOutboundTailGate: Equatable {
         buffer.append(contentsOf: data)
         switch direction {
         case .receive:
-            if let end = ZModemInboundTerminationScanner.firstZFINEnd(in: buffer) {
+            if let frameRange = Self.firstZFINRange(in: buffer) {
                 // 丢弃候选前的零散字节，只输出这一个完整 ZFIN 应答帧。
-                let frame = Data(buffer[..<end])
+                let frame = Data(buffer[frameRange])
                 closed = true
                 buffer.removeAll(keepingCapacity: false)
                 return frame
@@ -165,5 +165,49 @@ struct ZModemOutboundTailGate: Equatable {
             return i..<(i + 2)
         }
         return nil
+    }
+
+    /// 返回首个完整十六进制或二进制 ZFIN 帧的范围；与扫描器使用同一套完整性判断。
+    private static func firstZFINRange(in bytes: [UInt8]) -> Range<Int>? {
+        let count = bytes.count
+        var i = 0
+        while i + 6 <= count {
+            if bytes[i] == 0x2A, bytes[i + 1] == 0x2A, bytes[i + 2] == 0x18 {
+                let kind = bytes[i + 3]
+                if kind == 0x42, bytes[i + 4] == 0x30, bytes[i + 5] == 0x38 {
+                    let hexStart = i + 4
+                    let hexEnd = hexStart + 14
+                    guard hexEnd <= count else { return nil }
+                    var hexOK = true
+                    for j in hexStart..<hexEnd where !isHex(bytes[j]) { hexOK = false; break }
+                    if hexOK, hexEnd + 1 < count, isHardTrailer(bytes[hexEnd]), isHardTrailer(bytes[hexEnd + 1]) {
+                        var end = hexEnd + 2
+                        while end < count, end - hexEnd < 4, isAnyTrailer(bytes[end]) { end += 1 }
+                        return i..<end
+                    }
+                } else if kind == 0x41 || kind == 0x43 {
+                    guard i + 5 <= count else { return nil }
+                    if bytes[i + 4] == 0x08 {
+                        let total = kind == 0x41 ? 7 : 9
+                        if i + total <= count { return i..<(i + total) }
+                        return nil
+                    }
+                }
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    private static func isHex(_ byte: UInt8) -> Bool {
+        (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x46) || (byte >= 0x61 && byte <= 0x66)
+    }
+
+    private static func isHardTrailer(_ byte: UInt8) -> Bool {
+        byte == 0x0D || byte == 0x0A || byte == 0x8A
+    }
+
+    private static func isAnyTrailer(_ byte: UInt8) -> Bool {
+        isHardTrailer(byte) || byte == 0x11
     }
 }

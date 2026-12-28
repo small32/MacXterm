@@ -50,6 +50,45 @@ public enum SftpError: Error, LocalizedError {
     }
 }
 
+/// 续传校验的诚实描述：只核对已存在片段的前缀内容，不宣称整文件已校验。
+public enum SftpResumeVerification: Equatable, Sendable {
+    case fresh
+    case prefixVerified
+    case prefixMismatchRestarted
+    case metadataOnlyRestarted
+
+    public var message: String {
+        switch self {
+        case .fresh: return "新建临时文件，从头传输"
+        case .prefixVerified: return "已核对续传前缀内容（未校验整文件）"
+        case .prefixMismatchRestarted: return "续传前缀与源文件不一致，已丢弃旧临时文件并从头传输"
+        case .metadataOnlyRestarted: return "无法核对续传前缀，已丢弃旧临时文件并从头传输"
+        }
+    }
+}
+
+/// 纯本地前缀比较辅助，便于单元测试与上传/下载复用。
+enum SftpPartialPrefix {
+    static func matches(localData: Data, remotePrefix: Data, offset: Int64 = 0) -> Bool {
+        guard offset >= 0, offset <= Int64(localData.count) else { return false }
+        let start = Int(offset)
+        let end = min(start + remotePrefix.count, localData.count)
+        return localData[start..<end] == remotePrefix.prefix(end - start) && end - start == remotePrefix.count
+    }
+
+    static func matches(localURL: URL, remotePrefix: Data, offset: Int64 = 0, limit: Int = 32 * 1024) -> Bool {
+        guard let file = FileHandle(forReadingAtPath: localURL.path) else { return false }
+        defer { try? file.close() }
+        guard offset >= 0 else { return false }
+        do {
+            try file.seek(toOffset: UInt64(offset))
+            let expectedCount = min(remotePrefix.count, limit)
+            guard let localPrefix = try file.read(upToCount: expectedCount), localPrefix.count == expectedCount else { return false }
+            return localPrefix == remotePrefix.prefix(expectedCount)
+        } catch { return false }
+    }
+}
+
 /// 传输失败或取消时如何处理 `.macxterm-part` 临时文件。
 public enum SftpPartialPolicy: Equatable, Sendable {
     /// 默认：清理临时文件，不在本地或远端留下半成品。
@@ -199,6 +238,8 @@ public final class RemoteSftpClient: SftpClientProtocol {
     public var retryCount: Int
     /// 失败或取消时临时文件的处置策略；成功时临时文件总是被原子替换或删除。
     public var partialPolicy: SftpPartialPolicy = .cleanup
+    /// 续传前缀核对结果通知（不泄露口令/密钥路径）；供 UI 显示“已核对续传前缀/前缀不一致已重传”。
+    public var onResumeVerification: ((SftpResumeVerification) -> Void)?
     /// 系统 ssh 回退（RSA 私钥、ssh-agent、bcrypt 加密私钥）的主机密钥确认闭包，入参为首选主机密钥的 SHA256 指纹。
     /// 确认通过后只信任并写入这一个密钥。未设置时按 hostKeyPolicy 处理：acceptAny 接受首个，pinned 必须命中首个密钥，custom 拒绝。
     public var hostKeyConfirmation: ((String) -> Bool)?
@@ -368,10 +409,25 @@ public final class RemoteSftpClient: SftpClientProtocol {
 
     /// 系统 ssh 回退连接：ssh-keyscan 取主机密钥 → 用户确认指纹 → 启动 `ssh -s <host> sftp`。
     private func connectViaSystemSSH(sshConfig: SSHConfig) async throws {
-        let keys = try await SystemSSHSupport.fetchHostKeys(config: sshConfig)
-        guard let trustedKey = selectSystemSSHHostKey(keys) else { throw SftpError.hostKeyRejected }
+        let material = try await SystemSSHSupport.prepareHostKeys(
+            config: sshConfig,
+            confirmation: { [self] display in confirmSystemHostKeyDisplay(display) },
+            keySelection: { [self] host, port, keys in
+                if host == sshConfig.host && port == sshConfig.port {
+                    // 与原逻辑一致：只信任首选密钥，不信任同批未确认的其他算法。
+                    guard let preferred = preferredSystemSSHHostKey(keys) else { throw SftpError.hostKeyRejected }
+                    return [preferred]
+                }
+                // ProxyJump 跳板机：白名单路径下按同样策略确认跳板机密钥。
+                guard let preferred = preferredSystemSSHHostKey(keys) else { throw SftpError.hostKeyRejected }
+                return [preferred]
+            })
+        guard let trustedKey = material.entries.first?.keys.first else {
+            SystemSSHSupport.cleanupHostKeyMaterial(material)
+            throw SftpError.hostKeyRejected
+        }
         // 只把用户实际确认（或 pinned 命中）的那一个密钥写入临时 known_hosts，绝不信任同批未确认的其他密钥。
-        let transport = try SystemSSHSftpTransport(config: sshConfig, hostKeys: [trustedKey])
+        let transport = try SystemSSHSftpTransport(config: sshConfig, hostKeys: [trustedKey], material: material)
         let sandbox = SFTPChannel(eventLoop: nil, channel: nil, handler: nil, process: transport)
         do {
             try await requestVersion(sandbox: sandbox)
@@ -389,6 +445,37 @@ public final class RemoteSftpClient: SftpClientProtocol {
 
     /// 选定唯一受信任的主机密钥：确认闭包只看到首选密钥的指纹，确认后也只用它；
     /// pinned 策略只在 keyscan 返回的密钥里挑选指纹命中的那一个；custom 无法取得 NIOSSH 公钥，拒绝。
+    func confirmSystemHostKeyDisplay(_ display: String) -> Bool {
+        guard !display.isEmpty else { return false }
+        if let confirmation = hostKeyConfirmation {
+            if Thread.isMainThread { return confirmation(display) }
+            var result = false
+            DispatchQueue.main.sync { result = confirmation(display) }
+            return result
+        }
+        // 未设置确认回调时：acceptAny 自动放行；pinned 需展示的全部指纹命中白名单后才放行；custom 拒绝。
+        switch hostKeyPolicy {
+        case .acceptAny:
+            return true
+        case .pinned(let fingerprints):
+            let displayed = display.split(separator: "\n").compactMap { line -> String? in
+                line.split(separator: " ").last.map(String.init)
+            }
+            return !displayed.isEmpty && displayed.allSatisfy { fingerprints.contains($0) }
+        case .custom:
+            return false
+        }
+    }
+
+    private func preferredSystemSSHHostKey(_ keys: [HostKeyLine]) -> HostKeyLine? {
+        guard let first = keys.first else { return nil }
+        switch hostKeyPolicy {
+        case .acceptAny: return first
+        case .pinned(let fingerprints): return fingerprints.contains(first.fingerprint) ? first : nil
+        case .custom: return nil
+        }
+    }
+
     private func selectSystemSSHHostKey(_ keys: [HostKeyLine]) -> HostKeyLine? {
         guard let first = keys.first else { return nil }
         if let confirmation = hostKeyConfirmation {
@@ -489,7 +576,30 @@ public final class RemoteSftpClient: SftpClientProtocol {
                 ownsPart = true
             }
             // 临时文件比远端还大或远端大小未知时不冒险续传，从头开始。
-            if received > 0 && (total <= 0 || received > total) { received = 0 }
+            if received > 0 && (total <= 0 || received > total) {
+                received = 0
+                onResumeVerification?(.metadataOnlyRestarted)
+            } else if received > 0 {
+                let checkLength = Int(min(received, Int64(chunkSize)))
+                let remotePrefixResponse = try await send(
+                    { SFTPWire.encodeRead(id: $0, handle: handle, offset: 0, length: UInt32(checkLength)) },
+                    sandbox: sandbox, retryOnTimeout: true)
+                let remotePrefix: Data?
+                switch remotePrefixResponse {
+                case .data(_, let chunk): remotePrefix = chunk
+                case .status(_, .eof, _): remotePrefix = Data()
+                default: remotePrefix = nil
+                }
+                if case .data = remotePrefixResponse, let prefix = remotePrefix,
+                   SftpPartialPrefix.matches(localURL: partURL, remotePrefix: prefix) {
+                    onResumeVerification?(.prefixVerified)
+                } else {
+                    received = 0
+                    onResumeVerification?(remotePrefix == nil ? .metadataOnlyRestarted : .prefixMismatchRestarted)
+                }
+            } else {
+                onResumeVerification?(.fresh)
+            }
             guard let file = FileHandle(forWritingAtPath: partURL.path) else {
                 throw SftpError.ioError("无法写入本地临时文件: \(partURL.path)")
             }
@@ -557,11 +667,31 @@ public final class RemoteSftpClient: SftpClientProtocol {
             }
             let partSize = Int64(truncatingIfNeeded: attrs.size)
             if partSize > 0 && partSize < total {
-                sent = partSize
-                ownsRemotePart = true
+                let checkLength = Int(min(partSize, Int64(chunkSize)))
+                let readHandle = try await openHandle(open: partPath, flags: [.read], sandbox: sandbox)
+                defer { Task { try? await closeHandle(readHandle, sandbox: sandbox) } }
+                let prefixResponse = try await send(
+                    { SFTPWire.encodeRead(id: $0, handle: readHandle, offset: 0, length: UInt32(checkLength)) },
+                    sandbox: sandbox, retryOnTimeout: true)
+                switch prefixResponse {
+                case .data(_, let chunk) where SftpPartialPrefix.matches(localData: data, remotePrefix: chunk):
+                    sent = partSize
+                    ownsRemotePart = true
+                    onResumeVerification?(.prefixVerified)
+                case .data:
+                    onResumeVerification?(.prefixMismatchRestarted)
+                    _ = try? await send({ SFTPWire.encodeRemove(id: $0, path: partPath) },
+                                        sandbox: sandbox, ignoreCancellation: true, timeout: cleanupTimeout)
+                default:
+                    onResumeVerification?(.metadataOnlyRestarted)
+                    _ = try? await send({ SFTPWire.encodeRemove(id: $0, path: partPath) },
+                                        sandbox: sandbox, ignoreCancellation: true, timeout: cleanupTimeout)
+                }
             } else if partSize == 0 {
                 ownsRemotePart = true
+                onResumeVerification?(.fresh)
             } else {
+                onResumeVerification?(.metadataOnlyRestarted)
                 // partSize >= total：旧临时文件可能属于别的版本（或比本地还大），绝不能直接提交；
                 // 删除后从头写。
                 _ = try? await send({ SFTPWire.encodeRemove(id: $0, path: partPath) },
@@ -653,9 +783,15 @@ public final class RemoteSftpClient: SftpClientProtocol {
                                     sandbox: sandbox, ignoreCancellation: true, timeout: timeout)
                 return
             }
-            _ = try? await send({ SFTPWire.encodeRename(id: $0, from: backup, to: remote) },
-                                sandbox: sandbox, ignoreCancellation: true, timeout: timeout)
-            throw SftpError.protocolError("替换目标失败，已尝试恢复原文件；临时文件保留供重试")
+            let restored = (try? await send({ SFTPWire.encodeRename(id: $0, from: backup, to: remote) },
+                                            sandbox: sandbox, ignoreCancellation: true, timeout: timeout)).flatMap { response -> Bool? in
+                if case .status(_, .ok, _) = response { return true }
+                return false
+            }
+            let notice = restored == true
+                ? "替换目标失败，已恢复原文件；临时文件保留供重试"
+                : "替换目标失败且恢复原文件失败，请手动从备份 \(backup) 恢复；临时文件保留供重试"
+            throw SftpError.protocolError(notice)
         default:
             throw SftpError.protocolError("RENAME 响应类型无效")
         }

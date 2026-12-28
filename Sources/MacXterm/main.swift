@@ -134,8 +134,13 @@ func main() {
         exit(1)
     case "credential":
         handleCredential(args)
+    case "ssh-config":
+        let result = SSHConfigPreflight.run(arguments: args)
+        if !result.stdout.isEmpty { print(result.stdout, terminator: "") }
+        if !result.stderr.isEmpty { FileHandle.standardError.write(Data(result.stderr.utf8)) }
+        exit(result.status)
     default:
-        print("用法: MacXterm <about|decode VALUE|import INI|export OUT [--template INI]|list|recent [N]|touch IDENT|rdp PATH|credential set-password|set-passphrase|delete|status IDENT>")
+        print("用法: MacXterm <about|decode VALUE|import INI|export OUT [--template INI]|list|recent [N]|touch IDENT|rdp PATH|credential set-password|set-passphrase|delete|status IDENT|ssh-config PATH --check>")
     }
 }
 

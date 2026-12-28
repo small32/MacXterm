@@ -110,3 +110,42 @@ final class OpenSSHKeyTests: XCTestCase {
         }
     }
 }
+
+
+final class OpenSSHEncryptedCipherCrossCheckTests: XCTestCase {
+    func testSSKeygenGenerated3DESAndAESGCMKeysParseWithPureSwift() throws {
+        let keygen = "/usr/bin/ssh-keygen"
+        guard FileManager.default.isExecutableFile(atPath: keygen) else {
+            throw XCTSkip("需要 ssh-keygen 生成临时测试密钥")
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("mx-cipher-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let passphrase = "mx-test-pass"
+        for cipher in ["3des-cbc", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com"] {
+            let path = root.appendingPathComponent("id_\(cipher.replacingOccurrences(of: "@", with: "_"))").path
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: keygen)
+            proc.arguments = ["-q", "-t", "ed25519", "-N", passphrase, "-Z", cipher, "-f", path]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try proc.run()
+            proc.waitUntilExit()
+            XCTAssertEqual(proc.terminationStatus, 0, "ssh-keygen -Z \(cipher) 失败")
+            XCTAssertNil(SystemSSHSupport.systemSSHAuthentication(for: .privateKey(path: path, passphrase: passphrase)),
+                         "\(cipher) 应走纯 Swift 解密，不应回退系统 ssh")
+            let parsed = try OpenSSHKey.parse(path: path, passphrase: passphrase)
+            XCTAssertNotNil(parsed.privateKey, "\(cipher) 应解析出 Ed25519 私钥")
+            XCTAssertThrowsError(try OpenSSHKey.parse(path: path, passphrase: "wrong-pass"),
+                                 "\(cipher) 错误口令必须失败")
+        }
+        // chacha20-poly1305@openssh.com 仍应明确回退系统 ssh
+        let chachaPath = root.appendingPathComponent("id_chacha").path
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: keygen)
+        proc.arguments = ["-q", "-t", "ed25519", "-N", passphrase, "-Z", "chacha20-poly1305@openssh.com", "-f", chachaPath]
+        try proc.run(); proc.waitUntilExit()
+        XCTAssertEqual(proc.terminationStatus, 0)
+        XCTAssertNotNil(SystemSSHSupport.systemSSHAuthentication(for: .privateKey(path: chachaPath, passphrase: passphrase)))
+    }
+}

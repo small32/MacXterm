@@ -14,6 +14,8 @@ public final class SystemSSHSession: @unchecked Sendable {
     private let config: SSHConfig
     private let plan: SystemSSHAuthPlan
     private let hostKeys: [HostKeyLine]
+    private let material: SystemSSHSupport.SystemSSHHostKeyMaterial?
+    private var tempConfigURL: URL?
     private let queue = DispatchQueue(label: "macxterm.system-ssh", qos: .userInitiated)
     private let queueKey = DispatchSpecificKey<Void>()
 
@@ -42,15 +44,18 @@ public final class SystemSSHSession: @unchecked Sendable {
     private var askpassCleanup: (() -> Void)?
 
     /// hostKeys 必须已经由调用方通过 HostKeyConfirmation 确认；start 会写入 0600 临时 known_hosts 并在结束/失败时删除。
-    public init(config: SSHConfig, hostKeys: [HostKeyLine]) throws {
+    public init(config: SSHConfig, hostKeys: [HostKeyLine],
+                material: SystemSSHSupport.SystemSSHHostKeyMaterial? = nil) throws {
         guard let plan = SystemSSHSupport.systemSSHAuthentication(for: config.authMethod) else {
             throw SSHError.invalidConfig("该认证方式不使用系统 SSH")
         }
         try SystemSSHSupport.validateConfig(config)
-        guard !hostKeys.isEmpty else { throw SSHError.hostKeyRejected }
+        let effectiveKeys = material?.flatKeys ?? hostKeys
+        guard !effectiveKeys.isEmpty else { throw SSHError.hostKeyRejected }
         self.config = config
         self.plan = plan
-        self.hostKeys = hostKeys
+        self.hostKeys = effectiveKeys
+        self.material = material
         queue.setSpecific(key: queueKey, value: ())
     }
 
@@ -62,6 +67,7 @@ public final class SystemSSHSession: @unchecked Sendable {
         if let url = tempKnownHostsURL {
             try? FileManager.default.removeItem(at: url)
         }
+        if let url = tempConfigURL { SSHConfigWhitelist.removeTemporaryConfig(url) }
         askpassCleanup?()
     }
 
@@ -103,8 +109,14 @@ public final class SystemSSHSession: @unchecked Sendable {
         guard !startedFlag else { throw SSHError.channelFailed("会话已启动") }
         guard !finishedFlag else { throw SSHError.channelFailed("会话已结束") }
 
-        let knownHostsURL = try SystemSSHSupport.makeTemporaryKnownHosts(hostKeys: hostKeys, host: config.host, port: config.port)
-        tempKnownHostsURL = knownHostsURL
+        let knownHostsURL: URL
+        if let material {
+            knownHostsURL = material.knownHostsURL
+            tempConfigURL = material.tempConfigURL
+        } else {
+            knownHostsURL = try SystemSSHSupport.makeTemporaryKnownHosts(hostKeys: hostKeys, host: config.host, port: config.port)
+            tempKnownHostsURL = knownHostsURL
+        }
 
         var environment = SystemSSHSupport.makeLaunchEnvironment(config: config, plan: plan)
         if case .agent = plan, environment["SSH_AUTH_SOCK"] == nil {
@@ -127,7 +139,8 @@ public final class SystemSSHSession: @unchecked Sendable {
 
         let arguments: [String]
         do {
-            arguments = try SystemSSHSupport.makeTerminalArguments(config: config, knownHostsURL: knownHostsURL, plan: plan)
+            arguments = try SystemSSHSupport.makeTerminalArguments(config: config, knownHostsURL: knownHostsURL, plan: plan,
+                                                                   resolved: material?.resolved, configFileURL: material?.tempConfigURL)
         } catch {
             askpassCleanup?()
             askpassCleanup = nil
@@ -491,8 +504,13 @@ public final class SystemSSHSession: @unchecked Sendable {
     }
 
     private func removeTempKnownHostsLocked() {
-        guard let url = tempKnownHostsURL else { return }
-        tempKnownHostsURL = nil
-        SystemSSHSupport.removeTemporaryKnownHosts(url)
+        if let url = tempKnownHostsURL {
+            tempKnownHostsURL = nil
+            SystemSSHSupport.removeTemporaryKnownHosts(url)
+        }
+        if let url = tempConfigURL {
+            tempConfigURL = nil
+            SSHConfigWhitelist.removeTemporaryConfig(url)
+        }
     }
 }

@@ -87,11 +87,63 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
         zModemView(for: pane)?.handleZModemTransportLoss(reason: reason)
     }
 
-    /// splitView 创建终端视图后立即注入共享发送来源；接收方向仍由各自配置决定。
+    /// 按窗格注入 ZModem 发送配置：仅本窗格自己的候选/一次性授权生效，不跨标签、分屏或主机共享文件。
     private func configureZModemViews() {
         for case let view as MXTerminalView in splitView.subviews {
-            view.zModemConfiguration.pendingSendFile = { ZModemSendSourceStore.shared.pendingSendFile }
+            let pane = view.paneID
+            let destination = zModemDestination(for: pane)
+            view.zModemPaneID = pane
+            view.zModemDestination = { [weak self] in self?.zModemDestination(for: pane) ?? destination }
+            view.zModemSendCandidate = { [weak self] in self?.zModemSendCandidates[pane] }
+            view.zModemSendAuthorization = { [weak self] in
+                self?.zModemSendStore.validAuthorization(for: pane, destination: self?.zModemDestination(for: pane) ?? destination)
+            }
+            view.zModemCommitSendAuthorization = { [weak self] authorization in
+                self?.zModemSendStore.consumeAuthorization(authorization)
+            }
+            view.zModemRestoreSendAuthorization = { [weak self] authorization in
+                self?.zModemSendStore.restoreAuthorization(authorization)
+            }
+            view.zModemOnUserApproval = { [weak self] request, lifetime in
+                guard let self, self.zModemSendStore.approve(request, lifetime: lifetime) else { return }
+                self.zModemSendCandidates[pane] = request.file
+                // 重放真实 B01 引导头（**\x18B01）以开始发送；授权刚写入且为一次性，确认后不会再次要求确认。
+                self.splitView.feed(paneID: pane, data: Data(ZModemStreamRouter.headerPrefix + [0x31]))
+            }
+            view.zModemConfirmationPresenter = { [weak self] request in
+                self?.presentZModemSendConfirmation(request)
+            }
         }
+    }
+
+    private var zModemSendStore: ZModemSendSourceStore { ZModemSendSourceStore.shared }
+    /// 每个窗格最近一次明确选择/确认的文件（仅用于用户确认弹窗的候选；不构成发送授权）。
+    private var zModemSendCandidates: [UUID: URL] = [:]
+
+    private func zModemDestination(for pane: UUID) -> String {
+        if let controller = reconnectControllers[pane] {
+            return controller.destinationDisplay
+        }
+        if let key = tabManager.tabs.first(where: { $0.layout.paneIDs.contains(pane) })?.sessionPath?.key, !key.isEmpty {
+            return key
+        }
+        return "本地终端"
+    }
+
+    /// 面板选择文件时仅授权当前活动窗格；候选同时记入该窗格，供之后的远端 rz 请求确认。
+    private func presentZModemSendConfirmation(_ request: ZModemSendRequest) {
+        guard zModemView(for: request.paneID)?.pendingZModemSendRequest == request else { return }
+        let sizeText = request.fileSize.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? "未知大小"
+        let alert = NSAlert()
+        alert.messageText = "确认发送文件？"
+        alert.informativeText = "远端 \(request.destination) 请求接收文件：\n\(request.file.lastPathComponent)（\(sizeText)）\n路径：\(request.file.path)\n\n允许后仅此窗格可发送一次。"
+        alert.addButton(withTitle: "允许一次")
+        alert.addButton(withTitle: "拒绝")
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            zModemView(for: request.paneID)?.rejectPendingZModemSend()
+            return
+        }
+        zModemView(for: request.paneID)?.approvePendingZModemSend()
     }
 
     private func startZModemLifecycleMonitor() {
@@ -152,6 +204,8 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
         remoteResize.removeValue(forKey: pane)
         remoteConnections.removeValue(forKey: pane)
         reconnectControllers.removeValue(forKey: pane)?.stop()
+        zModemSendStore.revoke(paneID: pane)
+        zModemSendCandidates.removeValue(forKey: pane)
         zModemWatchdog.forget(pane)
         if let key = tabManager.tabs.first(where: { $0.layout.paneIDs.contains(pane) })?.sessionPath?.key {
             rdpClients.removeValue(forKey: key)?.stop()
@@ -444,18 +498,49 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
             onExit: { [weak self] _ in
                 guard let self else { return }
                 self.handleZModemTransportLoss(on: pane, reason: "SSH 会话已退出")
+                self.zModemSendStore.revoke(paneID: pane)
+                self.zModemSendCandidates.removeValue(forKey: pane)
             },
             onStateChange: { [weak self] state in
                 DispatchQueue.main.async {
                     guard let self, self.reconnectControllers[pane] != nil else { return }
                     if state != .connected {
                         self.handleZModemTransportLoss(on: pane, reason: "SSH 连接已断开")
+                        self.zModemSendStore.revoke(paneID: pane)
+                        self.zModemSendCandidates.removeValue(forKey: pane)
                     }
-                    self.root.statusBar.statusText = "\(session.displayAddr) · \(self.describe(state))"
+                    let optInHint = SystemSSHSupport.requiresSystemSSH(config.authMethod)
+                        ? nil : SSHConfigOptInStatus.detectForPureSwift().statusBarHint
+                    let suffix = optInHint.map { " · \($0)" } ?? ""
+                    self.root.statusBar.statusText = "\(session.displayAddr) · \(self.describe(state))\(suffix)"
                 }
             }
         )
+        controller.onAgentSigningState = { [weak self] agentState in
+            guard let self, self.reconnectControllers[pane] === controller else { return }
+            switch agentState {
+            case .waiting:
+                self.root.statusBar.statusText = "\(session.displayAddr) · \(agentState.displayText)"
+                self.root.statusBar.actionTitle = "取消等待"
+                self.root.statusBar.onAction = { [weak self] in
+                    self?.reconnectControllers[pane]?.cancelAgentSigning()
+                }
+            case .succeeded, .cancelled:
+                self.root.statusBar.statusText = "\(session.displayAddr) · \(agentState.displayText)"
+                self.root.statusBar.actionTitle = nil
+                self.root.statusBar.onAction = nil
+            case .failed(let reason):
+                self.root.statusBar.statusText = "\(session.displayAddr) · ssh-agent 签名失败：\(reason)"
+                self.root.statusBar.actionTitle = nil
+                self.root.statusBar.onAction = nil
+            }
+        }
         reconnectControllers[pane] = controller
+        if SystemSSHSupport.requiresSystemSSH(config.authMethod) {
+            root.statusBar.statusText = "\(session.displayAddr) · 加密私钥使用系统 ssh 认证（临时 known_hosts 严格校验）"
+        } else if let hint = SSHConfigOptInStatus.detectForPureSwift().statusBarHint {
+            root.statusBar.statusText = "\(session.displayAddr) · \(hint)"
+        }
         remoteInput[pane] = { controller.write($0) }
         remoteResize[pane] = { controller.resize(cols: $0, rows: $1) }
         presentingTab(tab.id)
@@ -569,16 +654,100 @@ extension MXMainWindowController {
     }
     @objc func showForwardingAction() { _ = longTail.showForwarding(from: window) }
     @objc func showSerialAction() { _ = longTail.showSerial(from: window) }
-    @objc func showZModemAction() { _ = longTail.showZModem(from: window) }
+    @objc func showZModemAction() {
+        let pane = showingHome ? nil : tabManager.activeTab?.activePaneID
+        let controller = longTail.showZModem(from: window, targetPaneID: pane,
+                                             targetDestination: pane.map { zModemDestination(for: $0) } ?? "本地终端")
+        controller.onSendFileSelected = { [weak self] pane, file in
+            self?.zModemSendCandidates[pane] = file
+        }
+    }
     @objc private func zModemStatusDidChange(_ notification: Notification) {
         guard let view = notification.object as? MXTerminalView,
               splitView.subviews.contains(where: { $0 === view }),
               let text = view.zModemStatusText else { return }
         root.statusBar.statusText = text
+        if let summary = view.zModemSummary, summary.phase == .completed {
+            let files = view.zModemLastCompletedFiles
+            let actionTitle: String?
+            switch summary.direction {
+            case .receive: actionTitle = files.isEmpty ? nil : "在 Finder 中显示"
+            case .send: actionTitle = summary.fileName == nil ? nil : "显示发送文件"
+            }
+            root.statusBar.actionTitle = actionTitle
+            root.statusBar.onAction = { [weak self] in self?.revealZModemFiles(view) }
+            recordZModemTransfer(view, summary: summary)
+        } else if let summary = view.zModemSummary, summary.phase == .cancelled || summary.phase == .failed {
+            let canRetry = summary.direction == .send
+                && (zModemSendCandidates[view.paneID].map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
+            root.statusBar.actionTitle = canRetry ? "重试发送" : nil
+            root.statusBar.onAction = canRetry ? { [weak self] in self?.retryZModemSend(on: view) } : nil
+            recordZModemTransfer(view, summary: summary)
+        } else {
+            root.statusBar.actionTitle = nil
+            root.statusBar.onAction = nil
+        }
         if view.isZModemTransferActive {
             startZModemLifecycleMonitor()
         } else if !splitView.subviews.contains(where: { ($0 as? MXTerminalView)?.isZModemTransferActive == true }) {
             stopZModemLifecycleMonitor()
+        }
+    }
+
+    private func recordZModemTransfer(_ view: MXTerminalView, summary: ZModemTransferSummary) {
+        let direction: MXTransferRecord.Direction = summary.direction == .receive ? .zmodemReceive : .zmodemSend
+        let phase: MXTransferRecord.Phase
+        switch summary.phase {
+        case .completed: phase = .completed
+        case .cancelled: phase = .cancelled
+        case .failed: phase = .failed
+        case .active, .awaitingConfirmation: return
+        }
+        let sourceFile = summary.direction == .send ? zModemSendCandidates[view.paneID] : nil
+        let files = summary.direction == .receive ? view.zModemLastCompletedFiles
+                    : (phase == .completed ? view.zModemLastCompletedFiles : (sourceFile.map { [$0] } ?? []))
+        MXTransferHistory.shared.add(MXTransferRecord(
+            direction: direction, phase: phase, fileName: summary.fileName,
+            destination: summary.destination, transferredBytes: summary.transferredBytes,
+            expectedBytes: summary.expectedBytes, files: files,
+            detail: view.zModemStatusText ?? "", paneID: view.paneID))
+    }
+
+    private func retryZModemSend(on view: MXTerminalView) {
+        guard splitView.subviews.contains(where: { $0 === view }),
+              let file = zModemSendCandidates[view.paneID],
+              FileManager.default.fileExists(atPath: file.path) else { return }
+        let pane = view.paneID
+        zModemSendStore.authorize(paneID: pane, file: file, destination: zModemDestination(for: pane))
+        splitView.feed(paneID: pane, data: Data(ZModemStreamRouter.headerPrefix + [0x31]))
+    }
+
+    @objc func revealRecentTransfer(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID,
+              let record = MXTransferHistory.shared.record(id: id) else { return }
+        if record.canReveal { NSWorkspace.shared.activateFileViewerSelecting(record.files) }
+    }
+
+    @objc func retryRecentTransfer(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID,
+              let record = MXTransferHistory.shared.record(id: id),
+              record.direction == .zmodemSend, let paneID = record.paneID,
+              let current = splitView.subviews.compactMap({ $0 as? MXTerminalView }).first(where: { $0.paneID == paneID }),
+              zModemDestination(for: paneID) == record.destination,
+              let file = zModemSendCandidates[paneID],
+              FileManager.default.fileExists(atPath: file.path) else { return }
+        retryZModemSend(on: current)
+    }
+
+    /// 完成后的状态栏入口：只定位文件，不自动打开或执行文件。
+    private func revealZModemFiles(_ view: MXTerminalView) {
+        let files = view.zModemLastCompletedFiles
+        if !files.isEmpty {
+            NSWorkspace.shared.activateFileViewerSelecting(files)
+            return
+        }
+        if let candidate = zModemSendCandidates[view.paneID], FileManager.default.fileExists(atPath: candidate.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([candidate])
         }
     }
     @objc func toggleTheme() {

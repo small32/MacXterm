@@ -85,14 +85,15 @@ final class SystemSSHTests: XCTestCase {
         let encryptedEd25519 = try generateKey(name: "id_ed25519_enc", type: "ed25519", passphrase: "ed-passphrase")
         let encryptedRSA = try generateKey(name: "id_rsa_enc", type: "rsa", passphrase: "rsa-passphrase", bits: 2048)
         // 本机 ssh-keygen -Z 可生成、纯 Swift 尚未实现的 AEAD cipher：仍需系统 ssh 回退 + askpass。
-        let unsupportedCiphers = ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com"]
+        let unsupportedCiphers = ["chacha20-poly1305@openssh.com"]
         var unsupportedKeys: [(cipher: String, url: URL)] = []
         for cipher in unsupportedCiphers {
             let url = try generateKey(name: "id_ecdsa_unsupported_\(cipher)", type: "ecdsa", passphrase: "unsupported-passphrase", cipher: cipher)
             unsupportedKeys.append((cipher, url))
         }
         // 纯 Swift 新支持的 cipher（aes256-ctr 由默认加密的 encryptedEd25519/encryptedRSA 覆盖）。
-        let newCiphers = ["aes128-ctr", "aes192-ctr", "aes128-cbc", "aes192-cbc", "aes256-cbc"]
+        let newCiphers = ["aes128-ctr", "aes192-ctr", "aes128-cbc", "aes192-cbc", "aes256-cbc",
+                          "3des-cbc", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com"]
         var supportedKeys: [(cipher: String, url: URL)] = []
         for cipher in newCiphers {
             let url = try generateKey(name: "id_ed25519_\(cipher)", type: "ed25519", passphrase: "new-cipher-passphrase", cipher: cipher)
@@ -462,5 +463,50 @@ final class SystemSSHTests: XCTestCase {
         } catch {
             XCTFail("应抛 invalidConfig，实际: \(error)")
         }
+    }
+
+    func testMakeHostKeyConfirmationGroupsJumpsBeforeFinalTarget() throws {
+        let text = """
+        Host jump1
+            HostName 10.0.0.1
+            Port 2201
+        Host jump2
+            HostName 10.0.0.2
+            Port 2202
+        Host final.test
+            HostName 10.0.0.3
+            Port 2203
+            User app
+            ProxyJump jump1, jump2
+        """
+        let resolved = try SSHConfigWhitelist.resolve(host: "final.test", user: "fallback", port: 22, configText: text)
+        let b64 = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let key = HostKeyLine(keyType: "ssh-ed25519", base64: b64, blob: Data(base64Encoded: b64)!, fingerprint: fp)
+        let entries = resolved.knownHostsTargets.map { ($0.host, $0.port, [key]) }
+        let cfg = SSHConfig(host: "final.test", port: 22, user: "fallback", authMethod: .custom)
+        let confirmation = SystemSSHSupport.makeHostKeyConfirmation(config: cfg, resolved: resolved, entries: entries)
+
+        XCTAssertEqual(confirmation.hops.count, 3)
+        XCTAssertEqual(confirmation.jumpHops.map(\.alias), ["jump1", "jump2"])
+        XCTAssertEqual(confirmation.jumpHops.map(\.order), [1, 2])
+        XCTAssertEqual(confirmation.jumpHops.map(\.role), [.jump, .jump])
+        XCTAssertEqual(confirmation.finalHop?.host, "10.0.0.3")
+        XCTAssertEqual(confirmation.finalHop?.port, 2203)
+        XCTAssertEqual(confirmation.finalHop?.role, .finalTarget)
+        XCTAssertEqual(confirmation.finalHop?.alias, "final.test")
+        XCTAssertEqual(confirmation.finalHop?.knownHostsPattern, "[10.0.0.3]:2203")
+        XCTAssertTrue(confirmation.jumpHops[0].title.contains("跳板机 #1（jump1）"))
+        XCTAssertTrue(confirmation.finalHop?.title.contains("最终目标（final.test）") ?? false)
+        let display = confirmation.displayText
+        XCTAssertTrue(display.contains("跳板机（2 跳）:"))
+        XCTAssertTrue(display.contains("最终目标:"))
+        let jump1 = try XCTUnwrap(display.range(of: "跳板机 #1（jump1）")?.lowerBound)
+        let jump2 = try XCTUnwrap(display.range(of: "跳板机 #2（jump2）")?.lowerBound)
+        let final = try XCTUnwrap(display.range(of: "最终目标（final.test）")?.lowerBound)
+        XCTAssertLessThan(jump1, jump2)
+        XCTAssertLessThan(jump2, final)
+        XCTAssertEqual(confirmation.flatText,
+                       "10.0.0.3:2203 ssh-ed25519 \(fp)\n10.0.0.1:2201 ssh-ed25519 \(fp)\n10.0.0.2:2202 ssh-ed25519 \(fp)")
     }
 }

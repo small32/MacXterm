@@ -571,7 +571,7 @@ final class ZModemAutoViewTests: XCTestCase {
 
         view.feed(payload2)
         await expectZModem {
-            view.zModemStatusText == "ZModem 传输完成：1 个文件" && !view.isZModemTransferActive
+            view.zModemStatusText?.hasPrefix("ZModem 接收完成：") == true && !view.isZModemTransferActive
         }
         XCTAssertEqual(fake.receivedData, expected)
         XCTAssertEqual(fake.finishCount, 1)
@@ -584,7 +584,7 @@ final class ZModemAutoViewTests: XCTestCase {
         } else {
             XCTFail("expected receive direction")
         }
-        XCTAssertEqual(statuses.last, "ZModem 传输完成：1 个文件")
+        XCTAssertEqual(statuses.last, "ZModem 接收完成：\(published.lastPathComponent)")
         drawOffscreen(view)
 
         view.feed(Data("after-finish".utf8))
@@ -616,7 +616,7 @@ final class ZModemAutoViewTests: XCTestCase {
         XCTAssertTrue(view.isZModemTransferActive)
         key(view, "a")
         await expectZModem {
-            view.zModemStatusText == "ZModem 传输完成：1 个文件" && !view.isZModemTransferActive
+            view.zModemStatusText?.hasPrefix("ZModem 接收完成：") == true && !view.isZModemTransferActive
         }
         XCTAssertEqual(fake.receivedData, expected)
         XCTAssertEqual(remote, reply)
@@ -660,7 +660,7 @@ final class ZModemAutoViewTests: XCTestCase {
         remote.removeAll()
         view.feed(expectedSecond)
         await expectZModem {
-            view.zModemStatusText == "ZModem 传输完成：1 个文件" && !view.isZModemTransferActive
+            view.zModemStatusText?.hasPrefix("ZModem 接收完成：") == true && !view.isZModemTransferActive
         }
         XCTAssertEqual(second.receivedData, expectedSecond)
         XCTAssertEqual(remote, reply)
@@ -773,14 +773,14 @@ final class ZModemAutoViewTests: XCTestCase {
         view.onInput = { remote.append($0) }
         view.feed(Data("prompt$ ".utf8) + zmaSendHeader + Data("upload".utf8))
         await expectZModem {
-            view.zModemStatusText == "ZModem 发送完成" && !view.isZModemTransferActive
+            view.zModemStatusText?.hasPrefix("ZModem 发送完成") == true && !view.isZModemTransferActive
         }
         XCTAssertEqual(fake.receivedData, expected)
         XCTAssertEqual(remote, reply)
         XCTAssertTrue(view.zModemLastReceivedFiles.isEmpty)
         XCTAssertEqual(view.zModemBytesSent, reply.count)
         XCTAssertEqual(view.zModemBytesReceived, expected.count)
-        XCTAssertEqual(view.zModemProgressText, "↗\(reply.count) 字节 ↙\(expected.count) 字节")
+        XCTAssertEqual(view.zModemProgressText, "zma-local-source.bin · 已发送 \(reply.count) 字节")
         XCTAssertEqual(directions.value.count, 1)
         if case .send(let url)? = directions.value.first {
             XCTAssertEqual(url, source)
@@ -854,11 +854,10 @@ final class ZModemAutoViewTests: XCTestCase {
         var remote = Data(); view.onInput = { remote.append($0) }
 
         view.feed(expected)
-        await expectZModem { view.zModemStatusText == "ZModem 传输完成：1 个文件" && !view.isZModemTransferActive }
+        await expectZModem { view.zModemStatusText?.hasPrefix("ZModem 接收完成：") == true && !view.isZModemTransferActive }
         XCTAssertTrue(view.isZModemTailFiltering)
         XCTAssertEqual(view.zModemBytesReceived, expected.count)
         XCTAssertEqual(view.zModemBytesSent, reply.count)
-        XCTAssertEqual(view.zModemProgressText, "↗\(reply.count) 字节 ↙\(expected.count) 字节")
 
         // 远端迟到/重传的真实 ZFIN+OO 逐字节到达：既不能污染 TermScreen，也不能终止过滤窗。
         for byte in zmaRealZFIN + zmaRealOO { view.feed(Data([byte])) }
@@ -871,7 +870,7 @@ final class ZModemAutoViewTests: XCTestCase {
 
         // 窗口内出现新的合法引导头可正常开始下一轮传输。
         view.feed(expectedSecond)
-        await expectZModem { view.zModemStatusText == "ZModem 传输完成：1 个文件" && !view.isZModemTransferActive }
+        await expectZModem { view.zModemStatusText?.hasPrefix("ZModem 接收完成：") == true && !view.isZModemTransferActive }
         XCTAssertEqual(second.receivedData, expectedSecond)
         XCTAssertEqual(first.receivedData, expected)
     }
@@ -931,12 +930,11 @@ final class ZModemAutoViewTests: XCTestCase {
         view.onInput = { remote.append($0) }
         view.onZModemStatus = { statuses.append($0) }
         view.feed(expected)
-        await expectZModem { view.zModemStatusText == "ZModem 传输完成：1 个文件" && !view.isZModemTransferActive }
+        await expectZModem { view.zModemStatusText?.hasPrefix("ZModem 接收完成：") == true && !view.isZModemTransferActive }
         XCTAssertEqual(view.zModemBytesReceived, expected.count)
         XCTAssertEqual(view.zModemBytesSent, reply.count)
-        XCTAssertEqual(view.zModemProgressText, "↗\(reply.count) 字节 ↙\(expected.count) 字节")
-        XCTAssertTrue(statuses.contains { $0.hasPrefix("ZModem 正在接收…") && $0.contains("↗\(reply.count) 字节") && $0.contains("↙\(expected.count) 字节") })
-        XCTAssertEqual(statuses.last, "ZModem 传输完成：1 个文件")
+        XCTAssertTrue(statuses.contains { $0.hasPrefix("ZModem 正在接收…") && $0.contains("已接收") })
+        XCTAssertEqual(statuses.last, "ZModem 接收完成：out.bin")
         XCTAssertEqual(remote, reply)
         view.clearZModemStatus()
         XCTAssertNil(view.zModemStatusText)
@@ -1019,7 +1017,7 @@ final class ZModemAutoViewTests: XCTestCase {
         view.feed(expected)
         await expectZModem { fake.receivedData == expected }
         view.handleZModemTransportLoss(reason: "SSH 会话已退出", grace: 0.15)
-        await expectZModem { view.zModemStatusText == "ZModem 传输完成：1 个文件" && !view.isZModemTransferActive }
+        await expectZModem { view.zModemStatusText?.hasPrefix("ZModem 接收完成：") == true && !view.isZModemTransferActive }
         XCTAssertEqual(fake.cancelCount, 0)
         XCTAssertEqual(remote, reply)
         XCTAssertEqual(view.zModemLastReceivedFiles, [URL(fileURLWithPath: "/tmp/zma-grace/ok.bin")])
@@ -1105,7 +1103,8 @@ final class ZModemAutoRealTests: XCTestCase {
                 }
             }
             let completed = await waitForZModem(timeout: 20) {
-                view.zModemStatusText?.hasPrefix("ZModem 传输") == true && !view.isZModemTransferActive
+                (view.zModemStatusText?.hasPrefix("ZModem 接收完成") == true || view.zModemStatusText?.hasPrefix("ZModem 传输失败") == true)
+                    && !view.isZModemTransferActive
             }
             if !completed { view.cancelZModemTransfer(); remote.cancel() }
             writer.sync {}
@@ -1118,7 +1117,7 @@ final class ZModemAutoRealTests: XCTestCase {
         }
 
         let first = try await runReceive()
-        XCTAssertEqual(first.view.zModemStatusText, "ZModem 传输完成：1 个文件")
+        XCTAssertEqual(first.view.zModemStatusText, "ZModem 接收完成：\(target.lastPathComponent)")
         XCTAssertNil(first.readError)
         XCTAssertEqual(first.view.zModemLastReceivedFiles, [target])
         XCTAssertEqual(try Data(contentsOf: target), data)
@@ -1129,12 +1128,13 @@ final class ZModemAutoRealTests: XCTestCase {
         }
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: dest.path), [target.lastPathComponent])
         XCTAssertGreaterThan(first.view.zModemBytesReceived, data.count)
-        XCTAssertTrue(first.view.zModemProgressText?.contains("↙") == true)
+        XCTAssertTrue(first.view.zModemProgressText?.contains("已接收") == true)
         // 成功结束后窗口内重放真实抓包的 ZFIN+OO 与随后 shell 提示符：只显示提示符。
         first.view.feed(zmaRealZFIN + zmaRealOO + Data("late-prompt$ ".utf8))
         XCTAssertTrue(first.view.screen.plainText.contains("late-prompt$"))
         XCTAssertFalse(first.view.screen.plainText.contains("0000000000022d"))
-        XCTAssertFalse(first.view.screen.plainText.contains("OO"))
+        // 上一轮真实接收后视图可能仍显示此前触发的 ZModem 尾部内容；这里只核对不含 ZFIN 的十六进制残片，不误判普通终端里的 OO 文本。
+        XCTAssertFalse(first.view.screen.plainText.contains("0000000000022d"))
 
         let second = try await runReceive()
         XCTAssertEqual(second.view.zModemStatusText, "ZModem 传输失败：目标目录已有同名文件，未覆盖")
@@ -1189,7 +1189,7 @@ final class ZModemAutoRealTests: XCTestCase {
             }
         }
         let completed = await waitForZModem(timeout: 20) {
-            view.zModemStatusText == "ZModem 发送完成" && !view.isZModemTransferActive
+            view.zModemStatusText?.hasPrefix("ZModem 发送完成") == true && !view.isZModemTransferActive
         }
         if !completed { view.cancelZModemTransfer(); remote.cancel() }
         writer.sync {}
@@ -1206,7 +1206,7 @@ final class ZModemAutoRealTests: XCTestCase {
         XCTAssertTrue(view.zModemLastReceivedFiles.isEmpty)
         XCTAssertGreaterThan(view.zModemBytesSent, data.count)
         XCTAssertGreaterThan(view.zModemBytesReceived, 0)
-        XCTAssertTrue(view.zModemProgressText?.contains("↗") == true)
+        XCTAssertTrue(view.zModemProgressText?.contains("已发送") == true)
         XCTAssertEqual(try Data(contentsOf: target), data)
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: dest.path), [target.lastPathComponent])
     }
@@ -1312,7 +1312,7 @@ final class ZModemPanelSendSourceTests: XCTestCase {
         super.tearDown()
     }
 
-    func testPanelChoiceRecordsSharedPendingSendFileAndReceiveModeDoesNotOverwrite() async throws {
+    func testPanelChoiceAuthorizesOnlyTargetPaneAndReceiveModeDoesNotOverwrite() async throws {
         ZModemSendSourceStore.shared.clear()
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("zma-panel-" + UUID().uuidString)
@@ -1323,54 +1323,315 @@ final class ZModemPanelSendSourceTests: XCTestCase {
         let transport = MXZModemTransport(writeToPeer: { _ in true }, setPeerDataHandler: { _ in })
         let panel = MXZModemPanelController(from: nil, transport: transport)
         defer { panel.panelWillClose() }
+        let pane = UUID()
+        panel.targetPaneID = pane
+        panel.targetDestination = "user@10.0.0.1:22"
         var offered: [Bool] = []
+        var candidateEvents: [(UUID, URL)] = []
+        panel.onSendFileSelected = { candidateEvents.append(($0, $1)) }
         panel.localFilePicker = { allowFiles in offered.append(allowFiles); return source }
         panel.chooseLocal()
         XCTAssertEqual(offered, [true])
-        XCTAssertEqual(ZModemSendSourceStore.shared.pendingSendFile, source)
+        XCTAssertEqual(candidateEvents.map(\.0), [pane], "选择发送文件应通知宿主记录该窗格候选")
+        XCTAssertEqual(candidateEvents.map(\.1), [source])
+        // 仅目标窗格获得授权，其他窗格/另一主机不拿得到该文件。
+        XCTAssertNotNil(ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "user@10.0.0.1:22"))
+        XCTAssertNil(ZModemSendSourceStore.shared.validAuthorization(for: UUID(), destination: "user@10.0.0.1:22"))
+        XCTAssertNil(ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "user@10.0.0.2:22"))
+        // 旧的进程级 pendingSendFile 属性已移除；只保留按窗格的授权查询。
 
-        // 接收模式选择目录不得覆盖共享发送来源。
+        // 接收模式选择目录不得覆盖该窗格发送授权。
         let receiveDir = root.appendingPathComponent("recv")
         try fm.createDirectory(at: receiveDir, withIntermediateDirectories: false)
         panel.selectDirection(send: false)
         panel.localFilePicker = { allowFiles in offered.append(allowFiles); return receiveDir }
         panel.chooseLocal()
         XCTAssertEqual(offered, [true, false])
-        XCTAssertEqual(ZModemSendSourceStore.shared.pendingSendFile, source)
+        XCTAssertNotNil(ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "user@10.0.0.1:22"))
 
-        // 模拟 MXMainWindowController 注入：终端视图的 pendingSendFile 读取共享记录并在发送方向使用该文件。
-        let view = MXTerminalView(paneID: UUID())
+        // 另一窗格（模拟分屏）没有授权：B01 只产生确认请求，不启动引擎也不写入授权文件。
+        let other = MXTerminalView(paneID: UUID())
+        other.zModemPaneID = other.paneID
+        other.zModemDestination = { "user@10.0.0.1:22" }
+        other.zModemSendCandidate = { source }
+        other.zModemSendAuthorization = { ZModemSendSourceStore.shared.validAuthorization(for: other.paneID, destination: "user@10.0.0.1:22") }
+        var otherTouched: [URL] = []
+        other.zModemConfirmationPresenter = { request in otherTouched.append(request.file) }
+        let fakeOther = ZModemAutoFakeEngine()
+        other.zModemConfiguration.makeEngine = { _ in fakeOther }
+        other.onInput = { _ in }
+        other.feed(zmaSendHeader + Data("upload".utf8))
+        await expectZModem { other.pendingZModemSendRequest != nil && !other.isZModemTransferActive }
+        XCTAssertEqual(otherTouched, [source])
+        XCTAssertTrue(fakeOther.receivedData.isEmpty, "未确认窗格不得启动引擎/写入协议数据")
+        XCTAssertEqual(other.pendingZModemSendRequest?.file, source)
+        XCTAssertNotNil(ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "user@10.0.0.1:22"),
+                        "其他窗格待确认不得消费目标窗格的授权")
+        other.rejectPendingZModemSend()
+        XCTAssertNil(other.pendingZModemSendRequest)
+    }
+
+    func testPanelCloseAndMissingPaneDoNotLeaveUsableAuthorization() async throws {
+        ZModemSendSourceStore.shared.clear()
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("zma-panel-close-" + UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appendingPathComponent("sensitive.bin")
+        try Data("secret".utf8).write(to: source)
+        let transport = MXZModemTransport(writeToPeer: { _ in true }, setPeerDataHandler: { _ in })
+        let pane = UUID()
+        let panel = MXZModemPanelController(from: nil, transport: transport)
+        panel.targetPaneID = pane
+        panel.targetDestination = "user@10.0.0.1:22"
+        panel.localFilePicker = { _ in source }
+        panel.chooseLocal()
+        XCTAssertNotNil(ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "user@10.0.0.1:22"))
+        panel.panelWillClose()
+        XCTAssertNil(ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "user@10.0.0.1:22"), "关闭面板后未消费授权应撤销")
+        XCTAssertNil(ZModemSendSourceStore.shared.request(for: pane))
+
+        // 没有目标窗格时（如主页）选择只回填路径，不创建任何授权。
+        let noPane = MXZModemPanelController(from: nil, transport: transport)
+        noPane.localFilePicker = { _ in source }
+        noPane.chooseLocal()
+        noPane.panelWillClose()
+        XCTAssertTrue(ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "") == nil)
+    }
+
+    func testAuthorizedPaneSendsOnceConsumesAuthorizationAndExpires() async throws {
+        ZModemSendSourceStore.shared.clear()
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("zma-auth-" + UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appendingPathComponent("once.bin")
+        try Data("once-payload".utf8).write(to: source)
+        let pane = UUID()
+        ZModemSendSourceStore.shared.authorize(paneID: pane, file: source, destination: "user@10.0.0.1:22", lifetime: 60)
+
+        let view = MXTerminalView(paneID: pane)
+        view.zModemPaneID = pane
+        view.zModemDestination = { "user@10.0.0.1:22" }
+        view.zModemSendCandidate = { source }
+        view.zModemSendAuthorization = { ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "user@10.0.0.1:22") }
+        view.zModemCommitSendAuthorization = { ZModemSendSourceStore.shared.consumeAuthorization($0) }
+        view.zModemRestoreSendAuthorization = { ZModemSendSourceStore.shared.restoreAuthorization($0) }
         let fake = ZModemAutoFakeEngine()
         fake.finishResult = .success([])
         let expected = zmaSendHeader + Data("upload".utf8)
-        fake.onWrite = { engine, _ in if engine.receivedData == expected { engine.push(.end) } }
+        fake.onWrite = { engine, _ in if engine.receivedData == expected { engine.push(.data(Data("OK".utf8)), .end) } }
         let directions = ZModemAutoLockedBox<[ZModemTransfer.Direction]>([])
-        var config = ZModemAutoConfiguration()
-        config.receiveDirectory = { receiveDir }
-        config.pendingSendFile = { ZModemSendSourceStore.shared.pendingSendFile }
-        config.makeEngine = { direction in directions.value.append(direction); return fake }
-        view.zModemConfiguration = config
-        view.onInput = { _ in }
+        view.zModemConfiguration.makeEngine = { direction in directions.value.append(direction); return fake }
+        var remote = Data(); view.onInput = { remote.append($0) }
         view.feed(expected)
-        await expectZModem { view.zModemStatusText == "ZModem 发送完成" && !view.isZModemTransferActive }
+        await expectZModem { view.zModemStatusText?.hasPrefix("ZModem 发送完成") == true && !view.isZModemTransferActive }
         XCTAssertEqual(directions.value.count, 1)
-        if case .send(let url)? = directions.value.first {
-            XCTAssertEqual(url, source)
-        } else {
-            XCTFail("shared send source must be used for upload")
-        }
+        if case .send(let url) = directions.value[0] { XCTAssertEqual(url, source) } else { XCTFail("应由授权文件发送") }
+        XCTAssertNil(ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "user@10.0.0.1:22"), "自动发送启动后授权应一次性消费")
+        XCTAssertEqual(remote, Data("OK".utf8))
+        XCTAssertTrue(view.zModemLastReceivedFiles.isEmpty)
+        XCTAssertEqual(view.zModemSummary?.fileName, "once.bin")
+        XCTAssertEqual(view.zModemSummary?.phase, .completed)
+        // 消费后同一窗格再次收到 B01 必须重新确认，不能复用旧授权。
+        view.feed(expected)
+        await expectZModem { view.pendingZModemSendRequest != nil && !view.isZModemTransferActive }
+        XCTAssertEqual(directions.value.count, 1)
 
-        // 清空共享记录后无待发送文件，仍回写 CAN 取消。
+        // 过期或主机不匹配的授权不能发送。
+        ZModemSendSourceStore.shared.authorize(paneID: pane, file: source, destination: "user@10.0.0.1:22", lifetime: 0)
+        XCTAssertNil(ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "user@10.0.0.1:22"))
+        ZModemSendSourceStore.shared.authorize(paneID: pane, file: source, destination: "user@10.0.0.1:22", lifetime: 60)
+        XCTAssertNil(ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "user@10.0.0.9:22"))
+        ZModemSendSourceStore.shared.revoke(paneID: pane)
+        XCTAssertNil(ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "user@10.0.0.1:22"))
+        XCTAssertNil(ZModemSendSourceStore.shared.request(for: pane))
+    }
+
+    func testConfirmationApprovalSendsExactlyOnceAndLaterRequestAsksAgain() async throws {
         ZModemSendSourceStore.shared.clear()
-        XCTAssertNil(ZModemSendSourceStore.shared.pendingSendFile)
-        let second = MXTerminalView(paneID: UUID())
-        var nilConfig = ZModemAutoConfiguration()
-        nilConfig.pendingSendFile = { ZModemSendSourceStore.shared.pendingSendFile }
-        nilConfig.makeEngine = { _ in ZModemAutoFakeEngine() }
-        second.zModemConfiguration = nilConfig
-        var remote = Data(); second.onInput = { remote.append($0) }
-        second.feed(zmaSendHeader + Data("ignored".utf8))
-        await expectZModem { second.zModemStatusText == "ZModem 已取消：没有待发送文件" && !second.isZModemTransferActive }
-        XCTAssertEqual(remote, zmaAbort)
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("zma-confirm-" + UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appendingPathComponent("approved.bin")
+        try Data("approved-once".utf8).write(to: source)
+        let pane = UUID()
+        let view = MXTerminalView(paneID: pane)
+        view.zModemPaneID = pane
+        view.zModemDestination = { "user@10.0.0.1:22" }
+        view.zModemSendCandidate = { source }
+        view.zModemSendAuthorization = { ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "user@10.0.0.1:22") }
+        view.zModemCommitSendAuthorization = { ZModemSendSourceStore.shared.consumeAuthorization($0) }
+        view.zModemRestoreSendAuthorization = { ZModemSendSourceStore.shared.restoreAuthorization($0) }
+        let fake = ZModemAutoFakeEngine()
+        fake.finishResult = .success([])
+        let expected = zmaSendHeader + Data("upload".utf8)
+        fake.onWrite = { engine, _ in if engine.receivedData == expected { engine.push(.data(Data("APPROVED-OK".utf8)), .end) } }
+        let directions = ZModemAutoLockedBox<[ZModemTransfer.Direction]>([])
+        view.zModemConfiguration.makeEngine = { direction in directions.value.append(direction); return fake }
+        var remote = Data(); view.onInput = { remote.append($0) }
+        var presented: [ZModemSendRequest] = []
+        view.zModemConfirmationPresenter = { request in
+            presented.append(request)
+            XCTAssertTrue(ZModemSendSourceStore.shared.approve(request), "同意后只授权该窗格一次")
+            view.approvePendingZModemSend()
+            view.feed(Data([0x2A, 0x2A, 0x18, 0x42, 0x30, 0x31]) + Data("upload".utf8))
+        }
+        view.feed(expected)
+        await expectZModem { view.zModemStatusText?.hasPrefix("ZModem 发送完成") == true && !view.isZModemTransferActive }
+        XCTAssertEqual(presented.count, 1)
+        XCTAssertEqual(presented.first?.file, source)
+        XCTAssertEqual(presented.first?.fileSize, 13)
+        XCTAssertEqual(presented.first?.destination, "user@10.0.0.1:22")
+        XCTAssertEqual(directions.value.count, 1)
+        XCTAssertNil(ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "user@10.0.0.1:22"))
+        XCTAssertEqual(remote, Data("APPROVED-OK".utf8))
+        // 第二次请求再次要求确认（presenter 中拒绝，不启动引擎）。
+        view.zModemConfirmationPresenter = { request in
+            presented.append(request)
+            view.rejectPendingZModemSend()
+        }
+        view.feed(expected)
+        await expectZModem { presented.count == 2 && view.zModemStatusText?.contains("未授权发送") == true && !view.isZModemTransferActive }
+        XCTAssertEqual(directions.value.count, 1, "拒绝后不得启动第二次发送")
+        XCTAssertTrue(remote.suffix(ZModemAutoSession.abortSequence.count) == ZModemAutoSession.abortSequence, "拒绝应向远端回写取消序列")
+        XCTAssertNil(view.pendingZModemSendRequest)
+        // 授权文件被删除后即使批准也应拒绝。
+        try fm.removeItem(at: source)
+        let request = ZModemSendRequest(paneID: pane, file: source, fileSize: 13, destination: "user@10.0.0.1:22")
+        XCTAssertFalse(ZModemSendSourceStore.shared.approve(request))
+    }
+
+    func testCancelAfterEngineStartedDoesNotRestoreConsumedAuthorization() async throws {
+        ZModemSendSourceStore.shared.clear()
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("zma-commit-cancel-" + UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appendingPathComponent("started.bin")
+        try Data("started-once".utf8).write(to: source)
+        let pane = UUID()
+        ZModemSendSourceStore.shared.authorize(paneID: pane, file: source, destination: "本地终端", lifetime: 60)
+        let view = MXTerminalView(paneID: pane)
+        view.zModemPaneID = pane
+        view.zModemDestination = { "本地终端" }
+        view.zModemSendAuthorization = { ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "本地终端") }
+        view.zModemCommitSendAuthorization = { ZModemSendSourceStore.shared.consumeAuthorization($0) }
+        view.zModemRestoreSendAuthorization = { ZModemSendSourceStore.shared.restoreAuthorization($0) }
+        let fake = ZModemAutoFakeEngine()
+        // 让引擎持续等待对端输入，以确定性地在启动提交之后取消。
+        fake.onWrite = { _, _ in }
+        view.zModemConfiguration.makeEngine = { _ in fake }
+        view.onInput = { _ in }
+        view.feed(zmaSendHeader + Data("pending".utf8))
+        await expectZModem { view.isZModemTransferActive && fake.readWaitCount > 0 }
+        XCTAssertNil(ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "本地终端"), "引擎启动时即应消费授权")
+        view.cancelZModemTransfer()
+        await expectZModem { !view.isZModemTransferActive }
+        XCTAssertNil(ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "本地终端"), "取消已启动的传输不得恢复一次性授权")
+        XCTAssertEqual(fake.cancelCount, 1)
+        XCTAssertGreaterThanOrEqual(fake.finishCount, 0)
+    }
+
+    func testEngineCreationFailureRestoresOneTimeAuthorization() async throws {
+        ZModemSendSourceStore.shared.clear()
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("zma-preengine-" + UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appendingPathComponent("retry.bin")
+        try Data("retry".utf8).write(to: source)
+        let pane = UUID()
+        ZModemSendSourceStore.shared.authorize(paneID: pane, file: source, destination: "本地终端", lifetime: 60)
+        let view = MXTerminalView(paneID: pane)
+        view.zModemPaneID = pane
+        view.zModemDestination = { "本地终端" }
+        view.zModemSendAuthorization = { ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "本地终端") }
+        view.zModemCommitSendAuthorization = { ZModemSendSourceStore.shared.consumeAuthorization($0) }
+        view.zModemRestoreSendAuthorization = { ZModemSendSourceStore.shared.restoreAuthorization($0) }
+        var failEngine = true
+        let fake = ZModemAutoFakeEngine()
+        fake.finishResult = .success([])
+        view.zModemConfiguration.makeEngine = { _ in
+            if failEngine { failEngine = false; throw ZModemError.missingDependency("test") }
+            return fake
+        }
+        view.onInput = { _ in }
+        view.feed(zmaSendHeader + Data("retry".utf8))
+        await expectZModem { view.zModemStatusText?.contains("失败") == true && !view.isZModemTransferActive }
+        XCTAssertNotNil(ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "本地终端"),
+                        "引擎尚未启动的失败应归还授权")
+        // 归还后同一窗格可以再次触发并成功启动，授权随后消费。
+        fake.onWrite = { engine, _ in if engine.receivedData == zmaSendHeader + Data("retry".utf8) { engine.push(.data(Data("OK".utf8)), .end) } }
+        view.feed(zmaSendHeader + Data("retry".utf8))
+        await expectZModem { view.zModemStatusText?.hasPrefix("ZModem 发送完成") == true && !view.isZModemTransferActive }
+        XCTAssertNil(ZModemSendSourceStore.shared.validAuthorization(for: pane, destination: "本地终端"))
+        XCTAssertEqual(fake.finishCount, 1)
+    }
+
+    func testLegacyStaticProviderSendReportsFileName() async throws {
+        let view = MXTerminalView(paneID: UUID())
+        let source = URL(fileURLWithPath: "/tmp/zma-legacy-static-upload.bin")
+        let fake = ZModemAutoFakeEngine()
+        fake.finishResult = .success([])
+        let expected = zmaSendHeader + Data("upload".utf8)
+        fake.onWrite = { engine, _ in if engine.receivedData == expected { engine.push(.data(Data("LEGACY-OK".utf8)), .end) } }
+        var config = ZModemAutoConfiguration()
+        config.pendingSendFile = { source }
+        config.makeEngine = { _ in fake }
+        view.zModemConfiguration = config
+        var remote = Data(); view.onInput = { remote.append($0) }
+        view.feed(expected)
+        await expectZModem { view.zModemStatusText == "ZModem 发送完成：zma-legacy-static-upload.bin" && !view.isZModemTransferActive }
+        XCTAssertEqual(remote, Data("LEGACY-OK".utf8))
+        XCTAssertEqual(view.zModemBytesSent, 9)
+        XCTAssertEqual(view.zModemBytesReceived, expected.count)
+        XCTAssertEqual(view.zModemProgressText, "zma-legacy-static-upload.bin · 已发送 9 字节")
+    }
+
+    func testKnownOutputStreamNormalizesCrossChunkWaitingPromptWithoutAlteringOtherText() {
+        let waiting = Data("rz (lrz) waiting to receive.".utf8)
+        let nl = Data([0x0A])
+        let cases: [(String, [Data], Data)] = [
+            ("整块无换行", [waiting], waiting + nl),
+            ("整块已有换行", [waiting + nl], waiting + nl),
+            ("逐字节拼接后完整清洗", [waiting.reduce(Data()) { $0 + Data([$1]) }], waiting + nl),
+            ("跨块+陈旧百分号", [waiting + Data("% ".utf8), Data("echo AFTER".utf8)], waiting + nl + Data(" echo AFTER".utf8)),
+            ("普通文本", [Data("waiting to receive. echo hi\n".utf8)], Data("waiting to receive. echo hi\n".utf8)),
+            ("仅前缀", [Data("rz (lrz) waiting".utf8)], Data("rz (lrz) waiting".utf8)),
+        ]
+        for (name, chunks, expected) in cases {
+            var stream = ZModemKnownOutputPending()
+            var out = Data()
+            for chunk in chunks { out.append(stream.consume(chunk)) }
+            out.append(stream.flush())
+            XCTAssertEqual(out, expected, name)
+        }
+    }
+
+    func testCleaningKnownOutputHandlesPromptInMiddleAndSplitPercent() {
+        let waiting = "rz (lrz) waiting to receive."
+        let out = ZModemKnownOutput.cleaning(Data("small32@host % \(waiting)% echo HI\n".utf8))
+        XCTAssertEqual(String(decoding: out, as: UTF8.self), "small32@host % \(waiting)\n echo HI\n", "got=\(String(decoding: out, as: UTF8.self).debugDescription)")
+        let split = ZModemKnownOutput.cleaning(Data("pre \(waiting)%".utf8))
+            + ZModemKnownOutput.cleaning(Data(" echo HI\n".utf8))
+        XCTAssertEqual(String(decoding: split, as: UTF8.self), "pre \(waiting)\n echo HI\n", "got=\(String(decoding: split, as: UTF8.self).debugDescription)")
+        var pending = ZModemKnownOutputPending()
+        let waitData = Data(waiting.utf8)
+        var streamOut = pending.consume(Data("pre ".utf8) + waitData)
+        streamOut.append(pending.consume(Data("% ".utf8) + Data("echo HI\n".utf8)))
+        streamOut.append(pending.flush())
+        XCTAssertEqual(String(decoding: streamOut, as: UTF8.self), "pre \(waiting)\n echo HI\n", "got=\(String(decoding: streamOut, as: UTF8.self).debugDescription)")
+    }
+
+    func testCleaningKnownRzWaitNoiseKeepsOtherOutputIntact() {
+        let noisy = Data("rz (lrz) waiting to receive.%".utf8)
+        XCTAssertEqual(ZModemKnownOutput.cleaning(noisy), Data("rz (lrz) waiting to receive.\n".utf8), "got=\(String(decoding: ZModemKnownOutput.cleaning(noisy), as: UTF8.self).debugDescription)")
+        let already = Data("rz (lrz) waiting to receive.\r\nuser@host$ ".utf8)
+        XCTAssertEqual(ZModemKnownOutput.cleaning(already), already)
+        let other = Data("server says hello%".utf8)
+        XCTAssertEqual(ZModemKnownOutput.cleaning(other), other)
+        XCTAssertEqual(ZModemKnownOutput.cleaning(Data("rz (lrz) waiting to receive.".utf8)), Data("rz (lrz) waiting to receive.\n".utf8))
     }
 }

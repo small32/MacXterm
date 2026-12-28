@@ -71,8 +71,9 @@ public enum SystemSSHSupport {
 
     /// 返回需要系统 SSH 的认证方案；返回 nil 表示继续走纯 Swift NIOSSH 路径。
     /// 纯 Swift 路径现已覆盖：密码、明文/口令 bcrypt 的 Ed25519/ECDSA/RSA 私钥
-    /// （aes128-ctr、aes192-ctr、aes256-ctr、aes128-cbc、aes192-cbc、aes256-cbc）、ssh-agent。
-    /// 仅当 bcrypt 私钥使用了尚未实现的加密算法（如 chacha20-poly1305@openssh.com、aes*-gcm@openssh.com）
+    /// （aes128-ctr、aes192-ctr、aes256-ctr、aes128-cbc、aes192-cbc、aes256-cbc、3des-cbc、
+    /// aes128-gcm@openssh.com、aes256-gcm@openssh.com）、ssh-agent。
+    /// 仅当 bcrypt 私钥使用了尚未实现的加密算法（chacha20-poly1305@openssh.com）
     /// 且提供了口令时，仍返回 `.encryptedPrivateKey` 交由系统 ssh 的 askpass 处理；口令错误/缺失等其他错误
     /// 不在这里改写，调用方回到 NIOSSH 路径后会原样抛出。
     public static func systemSSHAuthentication(for authMethod: SSHAuthMethod) -> SystemSSHAuthPlan? {
@@ -159,6 +160,42 @@ public enum SystemSSHSupport {
     }
 
     /// 用 `/usr/bin/ssh-keyscan` 探测主机公钥（不写 known_hosts、不认证）。
+    /// 当显式设置 `MACXTERM_SSH_CONFIG` 指向隔离配置文件时，按白名单解析并生成临时 `-F` 配置；
+    /// 默认不读取用户真实 `~/.ssh/config`，不触碰用户 SSH 配置。
+    public static func resolvedTargetIfOptedIn(config: SSHConfig) throws -> (SSHResolvedTarget, URL)? {
+        guard let rawPath = ProcessInfo.processInfo.environment["MACXTERM_SSH_CONFIG"], !rawPath.isEmpty else { return nil }
+        let url = URL(fileURLWithPath: rawPath)
+        let text: String
+        do {
+            text = try SSHConfigWhitelist.readIsolatedConfig(at: url)
+        } catch {
+            throw SSHError.invalidConfig("MACXTERM_SSH_CONFIG 配置读取失败: \(error.localizedDescription)")
+        }
+        let resolved = try SSHConfigWhitelist.resolve(host: config.host, user: config.user,
+                                                       port: config.port, configText: text)
+        return (resolved, url)
+    }
+
+    public static func fetchHostKeys(host: String, port: UInt16, timeout: TimeInterval = 30) async throws -> [HostKeyLine] {
+        try validateHost(host)
+        guard port > 0 else { throw SSHError.invalidConfig("端口无效") }
+        let arguments = [sshKeyscanExecutable,
+            "-p", String(port),
+            "-T", String(keyscanTimeoutSeconds(timeout)),
+            "-t", "ed25519,ecdsa,rsa",
+            "--", host]
+        let effectiveTimeout = max(3.0, Double(keyscanTimeoutSeconds(timeout)) * 3.0 + 2.0)
+        return try await Task.detached(priority: .userInitiated) { () throws -> [HostKeyLine] in
+            let result = try runKeyscan(arguments: Array(arguments.dropFirst()), timeout: effectiveTimeout)
+            let keys = parseHostKeyLines(result.stdout)
+            guard !keys.isEmpty else {
+                let detail = diagnosticSummary(result.stderr, fallback: "ssh-keyscan 未返回可用主机密钥（状态码 \(result.status)）")
+                throw SSHError.connectFailed("无法获取主机密钥：\(detail)")
+            }
+            return keys
+        }.value
+    }
+
     public static func fetchHostKeys(config: SSHConfig) async throws -> [HostKeyLine] {
         try validateConfig(config)
         let arguments = makeKeyscanArguments(config: config)
@@ -318,99 +355,255 @@ public enum SystemSSHSupport {
 
     /// 把已确认的主机密钥写入权限为 0600 的唯一临时文件，返回 URL；调用方负责用 `removeTemporaryKnownHosts` 删除。
     public static func makeTemporaryKnownHosts(hostKeys: [HostKeyLine], host: String, port: UInt16) throws -> URL {
-        guard port != 0 else { throw SSHError.invalidConfig("port 无效") }
-        try validateHost(host)
-        guard !hostKeys.isEmpty else { throw SSHError.hostKeyRejected }
-        let pattern = knownHostsHostPattern(host: host, port: port)
-        var content = ""
-        for key in hostKeys {
-            guard allowedHostKeyTypes.contains(key.keyType),
-                  !key.base64.isEmpty,
-                  !key.base64.unicodeScalars.contains(where: {
-                      CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0)
-                  }) else {
-                throw SSHError.hostKeyRejected
-            }
-            content += "\(pattern) \(key.keyType) \(key.base64)\n"
-        }
+        try makeTemporaryKnownHosts(entries: [(host: host, port: port, keys: hostKeys)])
+    }
 
-        let fmTemp = FileManager.default.temporaryDirectory.path
-        let directory: String
-        if !fmTemp.isEmpty, !fmTemp.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) }) {
-            directory = fmTemp.hasSuffix("/") ? fmTemp : fmTemp + "/"
-        } else {
-            directory = "/tmp/"
-        }
-        var template = Array((directory + "macxterm-known-hosts-XXXXXX").utf8CString)
-        let fd: Int32 = template.withUnsafeMutableBufferPointer { buffer in
-            guard let base = buffer.baseAddress else { return -1 }
-            return mkstemp(base)
-        }
-        guard fd >= 0 else {
-            throw SSHError.connectFailed("无法创建临时 known_hosts：\(posixErrorMessage())")
-        }
-        let path = template.withUnsafeBufferPointer { buffer in
-            String(cString: buffer.baseAddress!)
-        }
-        let url = URL(fileURLWithPath: path)
-        // mkstemp 已是 0600；显式 fchmod 避免受 umask 影响。
-        guard fchmod(fd, 0o600) == 0 else {
-            let code = errno
-            Darwin.close(fd)
-            try? FileManager.default.removeItem(at: url)
-            throw SSHError.connectFailed("无法设置临时 known_hosts 权限：\(posixErrorMessage(code))")
-        }
-        let bytes = Array(content.utf8)
-        var offset = 0
-        var writeOK = true
-        while offset < bytes.count {
-            let written = bytes.withUnsafeBytes { raw -> Int in
-                guard let base = raw.baseAddress else { return -1 }
-                return Darwin.write(fd, base.advanced(by: offset), bytes.count - offset)
+    /// 为最终目标与所有 ProxyJump 跳板机分别写入严格 known_hosts 条目（0600 唯一临时文件）。
+    public static func makeTemporaryKnownHosts(entries: [(host: String, port: UInt16, keys: [HostKeyLine])]) throws -> URL {
+        guard !entries.isEmpty else { throw SSHError.connectFailed("缺少主机密钥条目") }
+        var lines: [String] = []
+        for entry in entries {
+            try validateHost(entry.host)
+            guard entry.port > 0, !entry.keys.isEmpty else { throw SSHError.connectFailed("主机密钥不完整") }
+            let prefix = entry.port == 22 ? entry.host : "[\(entry.host)]:\(entry.port)"
+            for line in entry.keys {
+                guard allowedHostKeyTypes.contains(line.keyType) else {
+                    throw SSHError.connectFailed("不支持的主机密钥类型：\(line.keyType)")
+                }
+                lines.append("\(prefix) \(line.publicKeyLine)")
             }
-            if written < 0 {
-                if errno == EINTR { continue }
-                writeOK = false
-                break
-            }
-            if written == 0 { writeOK = false; break }
-            offset += written
         }
-        if Darwin.close(fd) != 0 { writeOK = false }
-        guard writeOK else {
+        let url = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("macxterm-known-hosts-" + UUID().uuidString)
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+            throw SSHError.connectFailed("创建临时 known_hosts 失败")
+        }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let content = lines.joined(separator: "\n") + "\n"
+        do {
+            try content.write(to: url, atomically: false, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
             try? FileManager.default.removeItem(at: url)
             throw SSHError.connectFailed("写入临时 known_hosts 失败")
         }
         return url
     }
 
+    /// 供兼容旧调用的私有实现（下面原函数体改名）
+    private static func makeTemporaryKnownHostsLegacy(hostKeys: [HostKeyLine], host: String, port: UInt16) throws -> URL {
+        try makeTemporaryKnownHosts(entries: [(host: host, port: port, keys: hostKeys)])
+    }
+
     public static func removeTemporaryKnownHosts(_ url: URL) {
         try? FileManager.default.removeItem(at: url)
+    }
+
+    /// 系统 ssh 会话所需的一次性主机密钥材料（含 ProxyJump 每一跳）与临时 `-F` 配置。
+    public struct SystemSSHHostKeyMaterial: @unchecked Sendable {
+        public let entries: [(host: String, port: UInt16, keys: [HostKeyLine])]
+        public let knownHostsURL: URL
+        public let tempConfigURL: URL?
+        public let resolved: SSHResolvedTarget?
+        public let confirmation: SystemSSHHostKeyConfirmation?
+
+        public init(entries: [(host: String, port: UInt16, keys: [HostKeyLine])],
+                    knownHostsURL: URL,
+                    tempConfigURL: URL?,
+                    resolved: SSHResolvedTarget?,
+                    confirmation: SystemSSHHostKeyConfirmation? = nil) {
+            self.entries = entries
+            self.knownHostsURL = knownHostsURL
+            self.tempConfigURL = tempConfigURL
+            self.resolved = resolved
+            self.confirmation = confirmation
+        }
+
+        public var flatKeys: [HostKeyLine] { entries.flatMap(\.keys) }
+    }
+
+    public enum SystemSSHHostKeyHopRole: String, Equatable, Sendable {
+        case jump
+        case finalTarget
+    }
+
+    /// 按跳板机/最终目标分组的单跳主机密钥确认材料。
+    public struct SystemSSHHostKeyConfirmationHop: Equatable, Sendable {
+        public let role: SystemSSHHostKeyHopRole
+        public let order: Int
+        public let alias: String?
+        public let host: String
+        public let port: UInt16
+        public let keys: [HostKeyLine]
+
+        public var title: String {
+            switch role {
+            case .jump: return "跳板机 #\(order)" + (alias.map { "（\($0)）" } ?? "")
+            case .finalTarget: return "最终目标" + (alias.map { "（\($0)）" } ?? "")
+            }
+        }
+
+        public var knownHostsPattern: String {
+            SystemSSHSupport.knownHostsHostPattern(host: host, port: port)
+        }
+
+        public var displayText: String {
+            let address = port == 22 ? host : "\(host):\(port)"
+            return (["\(title): \(address)"] + keys.map { "  \($0.keyType) \($0.fingerprint)" })
+                .joined(separator: "\n")
+        }
+    }
+
+    /// 结构化主机密钥确认材料：`hops` 按 ProxyJump 顺序先列跳板机、最后列最终目标。
+    public struct SystemSSHHostKeyConfirmation: Equatable, Sendable {
+        public let hops: [SystemSSHHostKeyConfirmationHop]
+        /// 与旧 `prepareHostKeys(config:confirmation:)` 完全一致的扁平指纹文案。
+        public let flatText: String
+
+        public var jumpHops: [SystemSSHHostKeyConfirmationHop] {
+            hops.filter { $0.role == .jump }
+        }
+
+        public var finalHop: SystemSSHHostKeyConfirmationHop? {
+            hops.first { $0.role == .finalTarget }
+        }
+
+        /// 按“跳板机 / 最终目标”分组的可读文案。
+        public var displayText: String {
+            var sections: [String] = []
+            let jumps = jumpHops
+            if !jumps.isEmpty {
+                sections.append("跳板机（\(jumps.count) 跳）:\n" + jumps.map(\.displayText).joined(separator: "\n"))
+            }
+            if let finalHop {
+                sections.append("最终目标:\n" + finalHop.displayText)
+            }
+            return sections.joined(separator: "\n\n")
+        }
+    }
+
+    /// 由已扫描的每跳密钥构造分组确认材料；`entries` 顺序与 `targets` 一致（最终目标在前）。
+    public static func makeHostKeyConfirmation(
+        config: SSHConfig,
+        resolved: SSHResolvedTarget?,
+        entries: [(host: String, port: UInt16, keys: [HostKeyLine])]
+    ) -> SystemSSHHostKeyConfirmation {
+        func keys(for host: String, port: UInt16) -> [HostKeyLine] {
+            entries.first { $0.host == host && $0.port == port }?.keys ?? []
+        }
+        let jumps = resolved?.jumpChain ?? []
+        var hops: [SystemSSHHostKeyConfirmationHop] = jumps.enumerated().map { index, jump in
+            SystemSSHHostKeyConfirmationHop(role: .jump, order: index + 1, alias: jump.alias,
+                                            host: jump.host, port: jump.port,
+                                            keys: keys(for: jump.host, port: jump.port))
+        }
+        let finalHost = resolved?.host ?? config.host
+        let finalPort = resolved?.port ?? config.port
+        hops.append(SystemSSHHostKeyConfirmationHop(role: .finalTarget, order: hops.count + 1,
+                                                    alias: config.host, host: finalHost, port: finalPort,
+                                                    keys: keys(for: finalHost, port: finalPort)))
+        let flatText = entries.flatMap { entry in
+            let label = entry.port == 22 ? entry.host : "\(entry.host):\(entry.port)"
+            return entry.keys.map { "\(label) \($0.keyType) \($0.fingerprint)" }
+        }.joined(separator: "\n")
+        return SystemSSHHostKeyConfirmation(hops: hops, flatText: flatText)
+    }
+
+    /// 获取最终目标及所有 ProxyJump 跳板机的密钥、执行主机密钥确认、写入 0600 临时 known_hosts 与临时 `-F` 配置。
+    /// 仅当显式设置 `MACXTERM_SSH_CONFIG` 时读取白名单配置；默认不触碰用户 ~/.ssh/config。
+    public static func prepareHostKeys(config: SSHConfig, confirmation: (String) -> Bool,
+                                       keySelection: ((String, UInt16, [HostKeyLine]) throws -> [HostKeyLine])? = nil) async throws -> SystemSSHHostKeyMaterial {
+        try await prepareGroupedHostKeys(config: config,
+                                         confirmation: { confirmation($0.flatText) },
+                                         keySelection: keySelection)
+    }
+
+    /// 结构化确认版本：回调可按“跳板机 / 最终目标”分组展示 `confirmation.hops` 与 `confirmation.displayText`。
+    public static func prepareGroupedHostKeys(config: SSHConfig,
+                                              confirmation: (SystemSSHHostKeyConfirmation) -> Bool,
+                                              keySelection: ((String, UInt16, [HostKeyLine]) throws -> [HostKeyLine])? = nil) async throws -> SystemSSHHostKeyMaterial {
+        let optIn = try resolvedTargetIfOptedIn(config: config)
+        let resolved = optIn?.0
+        let targets = resolved?.knownHostsTargets ?? [(config.host, config.port)]
+        var entries: [(host: String, port: UInt16, keys: [HostKeyLine])] = []
+        for (host, port) in targets {
+            let scanned = try await fetchHostKeys(host: host, port: port, timeout: config.timeout)
+            let keys = try keySelection?(host, port, scanned) ?? scanned
+            guard !keys.isEmpty else { throw SSHError.hostKeyRejected }
+            entries.append((host, port, keys))
+        }
+        let grouped = makeHostKeyConfirmation(config: config, resolved: resolved, entries: entries)
+        guard confirmation(grouped) else {
+            throw SSHError.hostKeyRejected
+        }
+        let knownHosts = try makeTemporaryKnownHosts(entries: entries)
+        let tempConfig: URL?
+        if let resolved {
+            do {
+                tempConfig = try SSHConfigWhitelist.makeTemporaryConfig(resolved: resolved, knownHostsURL: knownHosts)
+            } catch {
+                removeTemporaryKnownHosts(knownHosts)
+                throw error
+            }
+        } else {
+            tempConfig = nil
+        }
+        SSHConfigOptInState.shared.recordSystemSSHSession(configPath: optIn?.1.path)
+        return SystemSSHHostKeyMaterial(entries: entries, knownHostsURL: knownHosts,
+                                        tempConfigURL: tempConfig, resolved: resolved,
+                                        confirmation: grouped)
+    }
+
+    public static func cleanupHostKeyMaterial(_ material: SystemSSHHostKeyMaterial?) {
+        guard let material else { return }
+        removeTemporaryKnownHosts(material.knownHostsURL)
+        if let config = material.tempConfigURL { SSHConfigWhitelist.removeTemporaryConfig(config) }
     }
 
     // MARK: - 参数与子进程环境
 
     public static func makeTerminalArguments(config: SSHConfig, knownHostsURL: URL, plan: SystemSSHAuthPlan) throws -> [String] {
-        var args = try commonArguments(config: config, knownHostsURL: knownHostsURL, plan: plan, verbose: true)
+        try makeTerminalArguments(config: config, knownHostsURL: knownHostsURL, plan: plan, resolved: nil, configFileURL: nil)
+    }
+
+    /// 使用白名单解析后的目标与临时 `-F` 配置（包含 ProxyJump）；跳板机也受严格主机密钥校验约束。
+    public static func makeTerminalArguments(config: SSHConfig, knownHostsURL: URL, plan: SystemSSHAuthPlan,
+                                             resolved: SSHResolvedTarget?, configFileURL: URL?) throws -> [String] {
+        var args = try commonArguments(config: config, knownHostsURL: knownHostsURL, plan: plan,
+                                       verbose: true, resolved: resolved, configFileURL: configFileURL)
         let userIndex = args.firstIndex(of: "-l").map { $0 + 2 } ?? 2
         args.insert(contentsOf: ["-tt", "-v"], at: min(userIndex, args.count))
-        args.append(contentsOf: ["--", config.host])
+        args.append(contentsOf: ["--", resolved != nil && configFileURL != nil ? SSHConfigWhitelist.finalHostAlias : (resolved?.host ?? config.host)])
         return args
     }
 
     /// SFTP 回退可直接使用：`/usr/bin/ssh <options> -s -- <host> sftp`。
     public static func makeSFTPArguments(config: SSHConfig, knownHostsURL: URL, plan: SystemSSHAuthPlan) throws -> [String] {
-        var args = try commonArguments(config: config, knownHostsURL: knownHostsURL, plan: plan, verbose: false)
-        args.append(contentsOf: ["-s", "--", config.host, "sftp"])
+        try makeSFTPArguments(config: config, knownHostsURL: knownHostsURL, plan: plan, resolved: nil, configFileURL: nil)
+    }
+
+    public static func makeSFTPArguments(config: SSHConfig, knownHostsURL: URL, plan: SystemSSHAuthPlan,
+                                         resolved: SSHResolvedTarget?, configFileURL: URL?) throws -> [String] {
+        var args = try commonArguments(config: config, knownHostsURL: knownHostsURL, plan: plan,
+                                       verbose: false, resolved: resolved, configFileURL: configFileURL)
+        let destination = resolved != nil && configFileURL != nil ? SSHConfigWhitelist.finalHostAlias : (resolved?.host ?? config.host)
+        args.append(contentsOf: ["-s", "--", destination, "sftp"])
         return args
     }
 
-    private static func commonArguments(config: SSHConfig, knownHostsURL: URL, plan: SystemSSHAuthPlan, verbose: Bool) throws -> [String] {
+    private static func commonArguments(config: SSHConfig, knownHostsURL: URL, plan: SystemSSHAuthPlan, verbose: Bool,
+                                        resolved: SSHResolvedTarget? = nil, configFileURL: URL? = nil) throws -> [String] {
         try validateConfig(config)
         guard knownHostsURL.isFileURL, knownHostsURL.path.hasPrefix("/") else {
             throw SSHError.invalidConfig("临时 known_hosts 路径无效")
         }
-        var args: [String] = ["-F", "/dev/null", "-p", String(config.port), "-l", config.user]
+        if let configFileURL {
+            guard configFileURL.isFileURL, configFileURL.path.hasPrefix("/") else {
+                throw SSHError.invalidConfig("临时 ssh_config 路径无效")
+            }
+        }
+        let configFilePath = configFileURL?.path ?? "/dev/null"
+        var args: [String] = ["-F", configFilePath, "-p", String(resolved?.port ?? config.port), "-l", resolved?.user ?? config.user]
         if let keyPath = plan.keyPath {
             guard !keyPath.isEmpty, !keyPath.utf8.contains(0) else {
                 throw SSHError.invalidConfig("私钥路径无效")

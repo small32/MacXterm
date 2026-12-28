@@ -133,7 +133,32 @@ public final class RDPClient {
         // 提供 prompt 时隐含启用默认例外存储，确保用户选择跳过后按主机+端口记住。
         let exceptions = exceptions ?? (certificatePrompt == nil ? nil : RDPCertificateExceptions())
         if let exceptions, exceptions.isSkipped(host: endpoint.host, port: endpoint.port) {
-            policy = .ignore
+            // 例外绑定证书指纹：仍先匿名探测当前证书，防止服务器换证书后静默沿用旧例外。
+            // 探测不可达时保留离线回退（直接按已记住的例外启动）；探测到指纹变更则清除旧例外并重新提示。
+            // 只把“探测不可达”当离线回退；例外文件写盘失败或用户拒绝必须照常抛出，不能绕过证书校验。
+            var info: RDPCertificateInfo?
+            do {
+                info = try await Self.probeCertificate(host: endpoint.host, port: endpoint.port,
+                                                       anchorDER: trustedRootDER)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                policy = .ignore
+            }
+            if let info {
+                if info.trusted || exceptions.matches(host: endpoint.host, port: endpoint.port,
+                                                      fingerprint: info.sha256Fingerprint) {
+                    policy = .ignore
+                } else {
+                    try exceptions.reset(host: endpoint.host, port: endpoint.port)
+                    guard let certificatePrompt else { throw RDPError.certificateRejected }
+                    guard await certificatePrompt(info) else { throw RDPError.certificateRejected }
+                    try Task.checkCancellation()
+                    try exceptions.skip(host: endpoint.host, port: endpoint.port,
+                                        fingerprint: info.sha256Fingerprint)
+                    policy = .ignore
+                }
+            }
         } else if let certificatePrompt {
             let info = try await Self.probeCertificate(host: endpoint.host, port: endpoint.port,
                                                        anchorDER: trustedRootDER)

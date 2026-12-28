@@ -178,8 +178,8 @@ private func vncDecode(_ decoder: VNCEncodingDecoder, _ bytes: [UInt8], encoding
                                 reader: &reader, framebuffer: &fb)
 }
 
-private func vncAssertDesktopError(_ expression: @autoclosure () throws -> Void, _ expected: DesktopError,
-                                   file: StaticString = #filePath, line: UInt = #line) {
+private func vncAssertDesktopError<T>(_ expression: @autoclosure () throws -> T, _ expected: DesktopError,
+                                      file: StaticString = #filePath, line: UInt = #line) {
     XCTAssertThrowsError(try expression(), file: file, line: line) { error in
         XCTAssertEqual(error as? DesktopError, expected, "unexpected error: \(error)", file: file, line: line)
     }
@@ -220,6 +220,32 @@ private func vncMakeTestJPEG(width: Int, height: Int, orientation: Int? = nil) -
     return [UInt8](output as Data)
 }
 
+private func vncMakeTestPNG(width: Int, height: Int) -> [UInt8] {
+    var pixels = [UInt8](repeating: 255, count: width * height * 4)
+    let colors: [VNCTestRGB] = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)]
+    for y in 0..<height {
+        for x in 0..<width {
+            let c = colors[(y * width + x) % colors.count]
+            let i = (y * width + x) * 4
+            pixels[i] = c.0; pixels[i + 1] = c.1; pixels[i + 2] = c.2
+        }
+    }
+    guard let provider = CGDataProvider(data: Data(pixels) as CFData),
+          let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                              bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+                              provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else {
+        preconditionFailure("cannot build PNG fixture image")
+    }
+    let output = NSMutableData()
+    guard let destination = CGImageDestinationCreateWithData(output, "public.png" as CFString, 1, nil) else {
+        preconditionFailure("cannot create PNG destination")
+    }
+    CGImageDestinationAddImage(destination, image, nil)
+    precondition(CGImageDestinationFinalize(destination), "cannot encode PNG fixture")
+    return [UInt8](output as Data)
+}
+
 private func vncServerInit(width: Int, height: Int, name: String = "VNC") -> [UInt8] {
     var bytes = Array("RFB 003.008\n".utf8)
     bytes += [1, 1]                 // security-types: count=1, type=None(1)
@@ -249,6 +275,10 @@ private final class VNCLoopbackServer: @unchecked Sendable {
     let port: UInt16
     private let listener: Int32
     private let updates: [[UInt8]]
+    private let acceptCount: Int
+    private let fragmentSize: Int
+    private let fragmentDelayMicroseconds: UInt32
+    private let closeAfterResponses: Int?
     private let group = DispatchGroup()
     private let lock = NSLock()
     private var failureText: String?
@@ -256,8 +286,12 @@ private final class VNCLoopbackServer: @unchecked Sendable {
     private var setEncodingsBytes: [UInt8] = []
     private var inputBytesStorage: [UInt8] = []
     private var requestsStorage: [[UInt8]] = []
+    private var nextUpdate = 0
+    private var responsesSent = 0
 
-    init(width: Int, height: Int, updates: [[UInt8]]) throws {
+    init(width: Int, height: Int, updates: [[UInt8]], acceptCount: Int = 1,
+         fragmentSize: Int = 0, fragmentDelayMicroseconds: UInt32 = 0,
+         closeAfterResponses: Int? = nil) throws {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw DesktopError.closed }
         var address = sockaddr_in()
@@ -279,6 +313,10 @@ private final class VNCLoopbackServer: @unchecked Sendable {
         self.width = width
         self.height = height
         self.updates = updates
+        self.acceptCount = max(1, acceptCount)
+        self.fragmentSize = max(0, fragmentSize)
+        self.fragmentDelayMicroseconds = fragmentDelayMicroseconds
+        self.closeAfterResponses = closeAfterResponses
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             defer { group.leave() }
@@ -341,6 +379,20 @@ private final class VNCLoopbackServer: @unchecked Sendable {
     }
 
     private func sendAll(_ fd: Int32, _ bytes: [UInt8]) -> Bool {
+        if fragmentSize > 0 {
+            var offset = 0
+            while offset < bytes.count {
+                let end = min(offset + fragmentSize, bytes.count)
+                if fragmentDelayMicroseconds > 0 { usleep(fragmentDelayMicroseconds) }
+                guard sendRaw(fd, Array(bytes[offset..<end])) else { return false }
+                offset = end
+            }
+            return true
+        }
+        return sendRaw(fd, bytes)
+    }
+
+    private func sendRaw(_ fd: Int32, _ bytes: [UInt8]) -> Bool {
         let sent = bytes.withUnsafeBytes { raw -> Int in
             var offset = 0
             while offset < raw.count {
@@ -375,18 +427,38 @@ private final class VNCLoopbackServer: @unchecked Sendable {
         return bytes
     }
 
+    private func nextScriptedUpdate() -> [UInt8]? {
+        lock.lock(); defer { lock.unlock() }
+        guard nextUpdate < updates.count else { return nil }
+        let update = updates[nextUpdate]
+        nextUpdate += 1
+        return update
+    }
+
+    private func shouldClosePeer() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        responsesSent += 1
+        return closeAfterResponses == responsesSent
+    }
+
     private func run() {
-        var descriptor = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
-        guard poll(&descriptor, 1, 5000) == 1 else {
-            setFailure("accept poll failed")
-            return
+        for connection in 0..<acceptCount {
+            var descriptor = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
+            guard poll(&descriptor, 1, connection == 0 ? 5000 : 3000) == 1 else {
+                if connection == 0 { setFailure("accept poll failed") }
+                break
+            }
+            let peer = accept(listener, nil, nil)
+            guard peer >= 0 else {
+                setFailure("accept failed errno=\(errno)")
+                return
+            }
+            serve(peer)
+            Darwin.close(peer)
         }
-        let peer = accept(listener, nil, nil)
-        guard peer >= 0 else {
-            setFailure("accept failed errno=\(errno)")
-            return
-        }
-        defer { Darwin.close(peer) }
+    }
+
+    private func serve(_ peer: Int32) {
         var noSigPipe: Int32 = 1
         setsockopt(peer, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         var timeout = timeval(tv_sec: 5, tv_usec: 0)
@@ -415,7 +487,6 @@ private final class VNCLoopbackServer: @unchecked Sendable {
         }
         recordSetEncodings(header + payload)
 
-        var nextUpdate = 0
         while true {
             guard let first = recvExact(peer, 1) else { break }
             switch first[0] {
@@ -425,9 +496,9 @@ private final class VNCLoopbackServer: @unchecked Sendable {
                     return
                 }
                 recordRequest(first + rest)
-                if nextUpdate < updates.count {
-                    guard sendAll(peer, updates[nextUpdate]) else { return }
-                    nextUpdate += 1
+                if let update = nextScriptedUpdate() {
+                    guard sendAll(peer, update) else { return }
+                    if shouldClosePeer() { return }
                 }
             case 4:
                 guard let rest = recvExact(peer, 7) else {
@@ -449,13 +520,185 @@ private final class VNCLoopbackServer: @unchecked Sendable {
     }
 }
 
+/// TLS-first RFB 回环夹具：TLS 从 RFB 第 0 字节开始，VNCAuth 后按极小分片慢速投递帧。
+private final class VNCTLSLoopbackServer: @unchecked Sendable {
+    private(set) var port: UInt16 = 0
+    let anchorDER: Data
+    private let dir: String
+    private let process: Process
+    private let group = DispatchGroup()
+
+    struct Connection: Decodable {
+        let securityType: Int
+        let authBytes: Int
+        let pixelFormat: String
+        let frameRequests: Int
+        let sentUpdates: Int
+        let tls: String
+    }
+
+    init(updates: [[UInt8]], chunkSize: Int = 5, chunkDelayMs: Double = 0.5) throws {
+        dir = NSTemporaryDirectory() + "MacXtermVNCTLS-" + UUID().uuidString
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let openssl = { (args: [String]) throws -> Void in
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+            p.arguments = args
+            p.standardInput = FileHandle.nullDevice
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try p.run(); p.waitUntilExit()
+            guard p.terminationStatus == 0 else { throw DesktopError.tlsFailed }
+        }
+        try openssl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", dir + "/server.key",
+                     "-out", dir + "/server.pem", "-days", "1", "-subj", "/CN=tls-vnc",
+                     "-addext", "basicConstraints=critical,CA:TRUE",
+                     "-addext", "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign",
+                     "-addext", "extendedKeyUsage=serverAuth",
+                     "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost"])
+        try openssl(["x509", "-in", dir + "/server.pem", "-outform", "DER", "-out", dir + "/server.der"])
+        anchorDER = try Data(contentsOf: URL(fileURLWithPath: dir + "/server.der"))
+        let hexList = updates.map { $0.map { String(format: "%02x", $0) }.joined() }
+        try JSONSerialization.data(withJSONObject: hexList)
+            .write(to: URL(fileURLWithPath: dir + "/updates.json"))
+
+        let script = dir + "/tls_vnc_fixture.py"
+        try """
+        import itertools, json, socket, ssl, sys, time
+        from pathlib import Path
+
+        _port, cert, key, folder = sys.argv[1], sys.argv[2], sys.argv[3], Path(sys.argv[4])
+        chunk, delay = int(sys.argv[5]), float(sys.argv[6])
+        updates = json.loads((folder / 'updates.json').read_text())
+        updates = [bytes.fromhex(item) for item in updates]
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(('127.0.0.1', 0))
+        srv.listen(4)
+        (folder / 'ready').write_text(str(srv.getsockname()[1]))
+
+        def read_exact(conn, n):
+            out = b''
+            while len(out) < n:
+                part = conn.recv(n - len(out))
+                if not part:
+                    raise EOFError()
+                out += part
+            return out
+
+        for index in itertools.count():
+            raw, _ = srv.accept()
+            rec = {'securityType': -1, 'authBytes': -1, 'pixelFormat': '',
+                   'frameRequests': 0, 'sentUpdates': 0, 'tls': 'not-attempted'}
+            try:
+                with ctx.wrap_socket(raw, server_side=True) as conn:
+                    conn.settimeout(8)
+                    rec['tls'] = 'ok'
+                    conn.sendall(b'RFB 003.008\\n')
+                    assert read_exact(conn, 12).startswith(b'RFB 003.')
+                    conn.sendall(bytes([1, 2]))
+                    rec['securityType'] = read_exact(conn, 1)[0]
+                    conn.sendall(bytes(range(1, 17)))
+                    rec['authBytes'] = len(read_exact(conn, 16))
+                    conn.sendall(b'\\x00\\x00\\x00\\x00')
+                    conn.sendall(b'\\x00\\x04\\x00\\x04' + bytes(16) + b'\\x00\\x00\\x00\\x07TLS-VNC')
+                    rec['pixelFormat'] = read_exact(conn, 20).hex()
+                    hdr = read_exact(conn, 4)
+                    assert hdr[0] == 2
+                    read_exact(conn, ((hdr[2] << 8) | hdr[3]) * 4)
+                    while True:
+                        req = read_exact(conn, 10)
+                        if req[0] != 3:
+                            break
+                        rec['frameRequests'] += 1
+                        if updates:
+                            data = updates[min(rec['frameRequests'] - 1, len(updates) - 1)]
+                            for off in range(0, len(data), chunk):
+                                conn.sendall(data[off:off + chunk])
+                                time.sleep(delay)
+                            rec['sentUpdates'] += 1
+            except Exception as exc:
+                if rec['tls'] != 'ok':
+                    rec['tls'] = type(exc).__name__
+            (folder / ('conn-%d.json' % index)).write_text(json.dumps(rec))
+        """.write(toFile: script, atomically: true, encoding: .utf8)
+
+        process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = [script, "0", dir + "/server.pem", dir + "/server.key",
+                             dir, String(chunkSize), String(chunkDelayMs)]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        let logPath = "/tmp/mx-abd-probe/desktop-r13-tls-fixture.log"
+        FileManager.default.createFile(atPath: logPath, contents: nil)
+        process.standardError = FileHandle(forWritingAtPath: logPath)
+        try process.run()
+        let proc = process
+        let waitGroup = group
+        waitGroup.enter()
+        DispatchQueue.global().async {
+            defer { waitGroup.leave() }
+            proc.waitUntilExit()
+        }
+        let ready = URL(fileURLWithPath: dir).appendingPathComponent("ready")
+        let deadline = ContinuousClock.now + .seconds(10)
+        var readyPort: UInt16?
+        while readyPort == nil {
+            if let text = try? String(contentsOf: ready, encoding: .utf8),
+               let value = UInt16(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                readyPort = value
+                break
+            }
+            guard ContinuousClock.now < deadline, process.isRunning else {
+                process.terminate()
+                throw DesktopError.timeout
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        guard let readyPort else {
+            process.terminate()
+            throw DesktopError.timeout
+        }
+        port = readyPort
+    }
+
+    deinit {
+        if process.isRunning { process.terminate() }
+        group.wait()
+        try? FileManager.default.removeItem(atPath: dir)
+    }
+
+    func connection(_ index: Int, timeout: TimeInterval = 6) -> Connection? {
+        let url = URL(fileURLWithPath: dir).appendingPathComponent("conn-\(index).json")
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        while true {
+            if let data = try? Data(contentsOf: url),
+               let record = try? JSONDecoder().decode(Connection.self, from: data) {
+                return record
+            }
+            if ContinuousClock.now >= deadline { return nil }
+            Thread.sleep(forTimeInterval: 0.03)
+        }
+    }
+
+    func makeClient(anchorDER: Data? = nil) throws -> VNCClient {
+        guard let record = BookmarkTemplate.record(for: .vnc, host: "127.0.0.1", port: port, user: nil) else {
+            throw DesktopError.invalidBookmark
+        }
+        return try VNCClient(endpoint: DesktopEndpoint(bookmark: record), trustedRootDER: anchorDER) { "secret12" }
+    }
+}
+
 final class VNCEncodingTests: XCTestCase {
     // MARK: - 协商、像素格式与滚轮纯映射
 
     func testSetEncodingsPreferenceOrderAndPixelFormatRules() {
-        XCTAssertEqual(VNCEncodingID.preferred, [7, 16, 5, 1, 0])
+        XCTAssertEqual(VNCEncodingID.preferred, [7, -260, 16, 5, 1, 0])
         XCTAssertEqual(VNCEncodingID.setEncodingsMessage,
-                       [2, 0, 0, 5, 0, 0, 0, 7, 0, 0, 0, 16, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0, 0])
+                       [2, 0, 0, 6, 0, 0, 0, 7, 255, 255, 254, 252,
+                        0, 0, 0, 16, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0, 0])
         XCTAssertEqual(VNCPixelFormat.negotiated.bytesPerPixel, 4)
         XCTAssertEqual(VNCPixelFormat.negotiated.bytesPerCPixel, 3)
         XCTAssertTrue(VNCPixelFormat.negotiated.isTightRGB888)
@@ -1056,6 +1299,113 @@ final class VNCEncodingTests: XCTestCase {
         for index in stride(from: 3, to: fb.count, by: 4) { XCTAssertEqual(fb[index], 255) }
     }
 
+    func testTightJPEGEXIFOrientation6RotatesActualPixels() throws {
+        // 2×2 象限：左上红、右上绿、左下蓝、右下黄；EXIF 6 顺时针 90° 后
+        // 左上蓝、右上红、左下黄、右下绿。
+        let jpeg = vncMakeTestJPEG(width: 2, height: 2, orientation: 6)
+        let wire = [UInt8]([0x90]) + vncCompactLength(jpeg.count) + jpeg
+        let decoder = VNCEncodingDecoder(width: 2, height: 2)
+        var fb = Data(count: 2 * 2 * 4)
+        try vncDecode(decoder, wire, encoding: 7, w: 2, h: 2, fb: &fb)
+        func sample(_ x: Int, _ y: Int) -> [UInt8] {
+            let i = (y * 2 + x) * 4
+            return Array(fb[i..<(i + 3)])
+        }
+        func near(_ a: [UInt8], _ b: [UInt8]) -> Bool {
+            zip(a, b).allSatisfy { abs(Int($0) - Int($1)) <= 28 }
+        }
+        XCTAssertTrue(near(sample(0, 0), [0, 0, 255]), "EXIF 6 左上应为蓝: \(sample(0, 0))")
+        XCTAssertTrue(near(sample(1, 0), [255, 0, 0]), "EXIF 6 右上应为红: \(sample(1, 0))")
+        XCTAssertTrue(near(sample(0, 1), [255, 255, 0]), "EXIF 6 左下应为黄: \(sample(0, 1))")
+        XCTAssertTrue(near(sample(1, 1), [0, 255, 0]), "EXIF 6 右下应为绿: \(sample(1, 1))")
+    }
+
+    func testTightJPEGEXIFTransposeAndTransverseAndCCWRotate() throws {
+        // 2×2 象限：TL红、TR绿、BL蓝、BR黄
+        let cases: [(Int, [UInt8], [UInt8], [UInt8], [UInt8])] = [
+            (5, [255, 0, 0], [0, 0, 255], [0, 255, 0], [255, 255, 0]), // 转置
+            (7, [255, 255, 0], [0, 255, 0], [0, 0, 255], [255, 0, 0]), // 副对角线转置
+            (8, [0, 255, 0], [255, 255, 0], [255, 0, 0], [0, 0, 255]), // 逆时针 90°
+        ]
+        func near(_ a: [UInt8], _ b: [UInt8]) -> Bool {
+            zip(a, b).allSatisfy { abs(Int($0) - Int($1)) <= 28 }
+        }
+        for (orientation, tl, tr, bl, br) in cases {
+            let jpeg = vncMakeTestJPEG(width: 2, height: 2, orientation: orientation)
+            let wire = [UInt8]([0x90]) + vncCompactLength(jpeg.count) + jpeg
+            let decoder = VNCEncodingDecoder(width: 2, height: 2)
+            var fb = Data(count: 2 * 2 * 4)
+            try vncDecode(decoder, wire, encoding: 7, w: 2, h: 2, fb: &fb)
+            func sample(_ x: Int, _ y: Int) -> [UInt8] {
+                let i = (y * 2 + x) * 4
+                return Array(fb[i..<(i + 3)])
+            }
+            XCTAssertTrue(near(sample(0, 0), tl), "EXIF \(orientation) TL: \(sample(0, 0))")
+            XCTAssertTrue(near(sample(1, 0), tr), "EXIF \(orientation) TR: \(sample(1, 0))")
+            XCTAssertTrue(near(sample(0, 1), bl), "EXIF \(orientation) BL: \(sample(0, 1))")
+            XCTAssertTrue(near(sample(1, 1), br), "EXIF \(orientation) BR: \(sample(1, 1))")
+        }
+    }
+
+    func testByteReaderPushBackWorksOnStreamReader() throws {
+        var chunks: [[UInt8]] = [[0x01, 0x02], [0x03, 0x04, 0x05], [0x06]]
+        var cursor = 0
+        var reader = VNCByteReader(stream: { count in
+            var out: [UInt8] = []
+            while out.count < count && cursor < chunks.count {
+                let need = count - out.count
+                let take = min(need, chunks[cursor].count)
+                out.append(contentsOf: chunks[cursor].prefix(take))
+                if take == chunks[cursor].count { cursor += 1 }
+                else { chunks[cursor].removeFirst(take) }
+            }
+            return out
+        })
+        let head = try reader.read(3)
+        XCTAssertEqual(head, [1, 2, 3])
+        reader.pushBack([9, 8])
+        XCTAssertEqual(try reader.readByte(), 9)
+        XCTAssertEqual(try reader.read(2), [8, 4])
+        XCTAssertEqual(try reader.read(2), [5, 6])
+    }
+
+    func testPrefixedEncodingsAdvertiseTightPNG() {
+        XCTAssertTrue(VNCEncodingID.preferred.contains(VNCEncodingID.tightPNG))
+        let msg = VNCEncodingID.setEncodingsMessage
+        XCTAssertEqual(msg[3], UInt8(VNCEncodingID.preferred.count))
+        let png = UInt32(bitPattern: VNCEncodingID.tightPNG)
+        let expected: [UInt8] = [UInt8((png >> 24) & 0xff), UInt8((png >> 16) & 0xff),
+                                 UInt8((png >> 8) & 0xff), UInt8(png & 0xff)]
+        XCTAssertTrue(msg.contains(expected))
+        XCTAssertEqual(expected, [0xff, 0xff, 0xfe, 0xfc])
+    }
+
+    func testTightPNGSubencodingDecodesRealPNG() throws {
+        let png = vncMakeTestPNG(width: 2, height: 2)
+        let wire = [UInt8]([0xA0]) + vncCompactLength(png.count) + png
+        let decoder = VNCEncodingDecoder(width: 2, height: 2)
+        var fb = Data(count: 2 * 2 * 4)
+        try vncDecode(decoder, wire, encoding: 7, w: 2, h: 2, fb: &fb)
+        var expected = VNCTestCanvas(width: 2, height: 2)
+        expected.set(x: 0, y: 0, (255, 0, 0))
+        expected.set(x: 1, y: 0, (0, 255, 0))
+        expected.set(x: 0, y: 1, (0, 0, 255))
+        expected.set(x: 1, y: 1, (255, 255, 0))
+        XCTAssertEqual(Array(fb), expected.pixels)
+    }
+
+    func testRawRectangleSupports16bppRGB565PixelFormat() throws {
+        let fmt = VNCPixelFormat(bitsPerPixel: 16, depth: 16, bigEndian: false, trueColor: true,
+                                 redMax: 31, greenMax: 63, blueMax: 31,
+                                 redShift: 11, greenShift: 5, blueShift: 0)
+        let decoder = VNCEncodingDecoder(width: 2, height: 1, format: fmt)
+        // 纯红 (31<<11)=0xF800, 纯绿 (63<<5)=0x07E0，小端字节序。
+        let wire: [UInt8] = [0x00, 0xF8, 0xE0, 0x07]
+        var fb = Data(count: 2 * 1 * 4)
+        try vncDecode(decoder, wire, encoding: 0, w: 2, h: 1, fb: &fb)
+        XCTAssertEqual(Array(fb), [255, 0, 0, 255, 0, 255, 0, 255])
+    }
+
     func testTightRejectsUnsupportedSubencodingsAndMalformedData() {
         let decoder = VNCEncodingDecoder(width: 4, height: 4)
         var fb = Data(count: 4 * 4 * 4)
@@ -1233,5 +1583,189 @@ final class VNCEncodingTests: XCTestCase {
         expected += pair(8, 0, 1)
         XCTAssertEqual(server.inputBytes, expected)
         XCTAssertEqual(server.setEncodings, VNCEncodingID.setEncodingsMessage)
+    }
+
+    // MARK: - 慢速分片、TLS-first、混合格式与重连
+
+    private func vncSlowReader(_ bytes: [UInt8], chunk: Int = 2) -> VNCByteReader {
+        var offset = 0
+        return VNCByteReader(stream: { count in
+            var out: [UInt8] = []
+            while out.count < count && offset < bytes.count {
+                let take = min(count - out.count, min(chunk, bytes.count - offset))
+                out.append(contentsOf: bytes[offset..<(offset + take)])
+                offset += take
+            }
+            return out
+        })
+    }
+
+    func testTLSFirstHandshakeDecodesSlowFragmentedFrame() throws {
+        let png = vncMakeTestPNG(width: 4, height: 4)
+        let payload = [UInt8(0xA0)] + vncCompactLength(png.count) + png
+        let update = vncFramebufferUpdate([vncRect(x: 0, y: 0, w: 4, h: 4, encoding: 7, payload: payload)])
+        let server = try VNCTLSLoopbackServer(updates: [update], chunkSize: 7, chunkDelayMs: 0.3)
+        let client = try server.makeClient(anchorDER: server.anchorDER)
+        defer { client.close() }
+        XCTAssertEqual(try client.connect(), "TLS-VNC")
+        let frame = try client.nextFrame()
+        XCTAssertEqual(frame.width, 4)
+        XCTAssertEqual(frame.height, 4)
+        var expected = VNCTestCanvas(width: 4, height: 4)
+        let colors: [VNCTestRGB] = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)]
+        for y in 0..<4 {
+            for x in 0..<4 { expected.set(x: x, y: y, colors[(y * 4 + x) % colors.count]) }
+        }
+        XCTAssertEqual(Array(frame.rgba), expected.pixels)
+        client.close()
+        let rec = server.connection(0)
+        XCTAssertEqual(rec?.tls, "ok")
+        XCTAssertEqual(rec?.securityType, 2)
+        XCTAssertEqual(rec?.authBytes, 16)
+        XCTAssertEqual(rec?.pixelFormat, "000000002018000100ff00ff00ff000810000000")
+        XCTAssertEqual(rec?.frameRequests, 1)
+        XCTAssertEqual(rec?.sentUpdates, 1)
+    }
+
+    func testTLSFirstRejectsPlainServerAndUntrustedAnchor() throws {
+        let plain = try VNCLoopbackServer(width: 4, height: 4, updates: [])
+        let plainRecord = BookmarkTemplate.record(for: .vnc, host: "127.0.0.1", port: plain.port, user: nil)!
+        let plainClient = try VNCClient(endpoint: DesktopEndpoint(bookmark: plainRecord),
+                                        trustedRootDER: nil) { "secret12" }
+        vncAssertDesktopError(try plainClient.connect(), .tlsFailed)
+        plainClient.close()
+        plain.wait()
+
+        let tls = try VNCTLSLoopbackServer(updates: [])
+        let other = try VNCTLSLoopbackServer(updates: [])
+        let untrusted = try tls.makeClient(anchorDER: other.anchorDER)
+        vncAssertDesktopError(try untrusted.connect(), .tlsFailed)
+        untrusted.close()
+    }
+
+    func testSlowFragmentedLoopbackDecodesMixedEncodings() throws {
+        let png = vncMakeTestPNG(width: 2, height: 2)
+        let pngUpdate = vncFramebufferUpdate([
+            vncRect(x: 0, y: 0, w: 2, h: 2, encoding: 7,
+                    payload: [UInt8(0xA0)] + vncCompactLength(png.count) + png),
+            vncRect(x: 2, y: 0, w: 2, h: 2, encoding: 7, payload: [0x80, 12, 34, 56])
+        ])
+        let secondUpdate = vncFramebufferUpdate([vncRect(x: 0, y: 0, w: 4, h: 4, encoding: 7,
+                                                         payload: [0x80, 21, 22, 23])])
+        let server = try VNCLoopbackServer(width: 4, height: 4, updates: [pngUpdate, secondUpdate],
+                                           fragmentSize: 3, fragmentDelayMicroseconds: 250)
+        let client = try server.makeClient()
+        defer { client.close(); server.wait() }
+        _ = try client.connect()
+        let first = try client.nextFrame()
+        let fillPixel: [UInt8] = [12, 34, 56, 255]
+        XCTAssertEqual(Array(first.rgba[0..<32]), [255, 0, 0, 255, 0, 255, 0, 255] + fillPixel + fillPixel +
+                       [0, 0, 255, 255, 255, 255, 0, 255] + fillPixel + fillPixel)
+        XCTAssertEqual(Array(first.rgba[32..<64]), Array(repeating: 0, count: 32))
+        let secondFrame = try client.nextFrame()
+        XCTAssertEqual(Array(secondFrame.rgba.prefix(8)), [21, 22, 23, 255, 21, 22, 23, 255])
+        client.close()
+        server.wait()
+        XCTAssertNil(server.failure)
+    }
+
+    func testLoopbackReconnectAfterAbnormalFrame() throws {
+        let corrupt = vncFramebufferUpdate([vncRect(x: 3, y: 0, w: 2, h: 1, encoding: 0,
+                                                    payload: [1, 2, 3, 0, 4, 5, 6, 0])])
+        let fill = vncFramebufferUpdate([vncRect(x: 0, y: 0, w: 2, h: 2, encoding: 7,
+                                                 payload: [0x80, 7, 77, 177])])
+        let server = try VNCLoopbackServer(width: 2, height: 2, updates: [corrupt, fill],
+                                           acceptCount: 2, closeAfterResponses: 2)
+        let first = try server.makeClient()
+        _ = try first.connect()
+        vncAssertDesktopError(try first.nextFrame(), .invalidFrame)
+        first.close()
+        let second = try server.makeClient()
+        defer { second.close() }
+        XCTAssertEqual(try second.connect(), "VNC")
+        let frame = try second.nextFrame()
+        XCTAssertEqual(Array(frame.rgba), [7, 77, 177, 255, 7, 77, 177, 255,
+                                           7, 77, 177, 255, 7, 77, 177, 255])
+        vncAssertDesktopError(try second.nextFrame(), .closed)
+        second.close()
+        server.wait()
+        XCTAssertNil(server.failure)
+        XCTAssertEqual(server.requests.count, 2)
+    }
+
+    func testMixedSlowStream16bpp24bppTightPNGAndEXIF5To8() throws {
+        var fb = Data(count: 4 * 2 * 4)
+
+        // 16bpp RGB565 Raw：纯红、纯绿、纯蓝、纯黄，各占 2 像素。
+        let rgb565 = VNCPixelFormat(bitsPerPixel: 16, depth: 16, bigEndian: false, trueColor: true,
+                                    redMax: 31, greenMax: 63, blueMax: 31,
+                                    redShift: 11, greenShift: 5, blueShift: 0)
+        let raw16: [UInt8] = [0x00, 0xF8, 0x00, 0xF8,
+                              0xE0, 0x07, 0xE0, 0x07,
+                              0x1F, 0x00, 0x1F, 0x00,
+                              0xE0, 0xFF, 0xE0, 0xFF]
+        var reader16 = vncSlowReader(raw16, chunk: 1)
+        try VNCEncodingDecoder(width: 4, height: 2, format: rgb565)
+            .decodeRectangle(x: 0, y: 0, width: 4, height: 2, encoding: 0,
+                             reader: &reader16, framebuffer: &fb)
+        XCTAssertEqual(Array(fb), [255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255,
+                                   0, 0, 255, 255, 0, 0, 255, 255, 255, 255, 0, 255, 255, 255, 0, 255])
+
+        // 24bpp RGB888 Raw 覆盖右侧两列，检验 3 字节像素读取。
+        let rgb24 = VNCPixelFormat(bitsPerPixel: 24, depth: 24, bigEndian: false, trueColor: true,
+                                   redMax: 255, greenMax: 255, blueMax: 255,
+                                   redShift: 0, greenShift: 8, blueShift: 16)
+        let raw24: [UInt8] = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]
+        var reader24 = vncSlowReader(raw24, chunk: 2)
+        try VNCEncodingDecoder(width: 4, height: 2, format: rgb24)
+            .decodeRectangle(x: 2, y: 0, width: 2, height: 2, encoding: 0,
+                             reader: &reader24, framebuffer: &fb)
+        XCTAssertEqual(Array(fb[8..<16]), [10, 20, 30, 255, 40, 50, 60, 255])
+        XCTAssertEqual(Array(fb[24..<32]), [70, 80, 90, 255, 100, 110, 120, 255])
+
+        let negotiated = VNCEncodingDecoder(width: 4, height: 2)
+        // Tight PNG 写入左下 2×2。
+        let png = vncMakeTestPNG(width: 2, height: 2)
+        let pngWire = [UInt8(0xA0)] + vncCompactLength(png.count) + png
+        var pngReader = vncSlowReader(pngWire, chunk: 3)
+        try negotiated.decodeRectangle(x: 0, y: 0, width: 2, height: 2, encoding: 7,
+                                       reader: &pngReader, framebuffer: &fb)
+        XCTAssertEqual(Array(fb[0..<8]), [255, 0, 0, 255, 0, 255, 0, 255])
+        XCTAssertEqual(Array(fb[16..<24]), [0, 0, 255, 255, 255, 255, 0, 255])
+
+        // EXIF 5…8：2×2 象限（左上红、右上绿、左下蓝、右下黄）依次转置/旋转。
+        let expectations: [(Int, [[UInt8]])] = [
+            (5, [[255, 0, 0], [0, 0, 255], [0, 255, 0], [255, 255, 0]]),
+            (6, [[0, 0, 255], [255, 0, 0], [255, 255, 0], [0, 255, 0]]),
+            (7, [[255, 255, 0], [0, 255, 0], [0, 0, 255], [255, 0, 0]]),
+            (8, [[0, 255, 0], [255, 255, 0], [255, 0, 0], [0, 0, 255]])
+        ]
+        for (orientation, corners) in expectations {
+            let jpeg = vncMakeTestJPEG(width: 2, height: 2, orientation: orientation)
+            let wire = [UInt8(0x90)] + vncCompactLength(jpeg.count) + jpeg
+            var reader = vncSlowReader(wire, chunk: 4)
+            try negotiated.decodeRectangle(x: 2, y: 0, width: 2, height: 2, encoding: 7,
+                                           reader: &reader, framebuffer: &fb)
+            let offsets = [8, 12, 24, 28]
+            func sample(_ index: Int) -> [UInt8] {
+                let offset = offsets[index]
+                return Array(fb[offset..<(offset + 3)])
+            }
+            for (index, expected) in corners.enumerated() {
+                let actual = sample(index)
+                XCTAssertTrue(zip(actual, expected).allSatisfy { abs(Int($0) - Int($1)) <= 30 },
+                              "EXIF \(orientation) 象限 \(index) 期望 \(expected)，实际 \(actual)")
+            }
+        }
+
+        // 异常压缩流报 invalidFrame 后，带重置位的合法 Tight 矩形仍可正常解码。
+        var bad = vncSlowReader([0x00, 2, 0x78, 0x9C], chunk: 1)
+        vncAssertDesktopError(try negotiated.decodeRectangle(x: 0, y: 0, width: 4, height: 2,
+                                                             encoding: 7, reader: &bad,
+                                                             framebuffer: &fb), .invalidFrame)
+        var recovered = vncSlowReader([0x80, 200, 100, 50], chunk: 1)
+        try negotiated.decodeRectangle(x: 0, y: 0, width: 4, height: 2, encoding: 7,
+                                       reader: &recovered, framebuffer: &fb)
+        XCTAssertEqual(Array(fb.prefix(4)), [200, 100, 50, 255])
     }
 }

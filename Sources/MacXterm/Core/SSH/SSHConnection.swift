@@ -29,6 +29,16 @@ public final class SSHConnection {
     public let config: SSHConfig
     public private(set) var isHandshakeComplete = false
 
+    /// 透传 ssh-agent 签名等待状态供 UI 显示；必须在连接前设置。
+    public var onAgentSigningState: ((SSHAgentSignState) -> Void)? {
+        didSet { agentSigner?.onStateChange = onAgentSigningState }
+    }
+
+    /// 取消尚未完成的 ssh-agent 签名尝试（不影响独立 ssh-agent 或其他连接）。
+    public func cancelAgentSigning() {
+        agentSigner?.cancelPending()
+    }
+
     private let group: EventLoopGroup
     private var channel: Channel?
     /// 当前 ssh-agent 认证的异步签名器；仅在调用方线程访问，供连接关闭/失败时取消悬挂签名。
@@ -55,6 +65,7 @@ public final class SSHConnection {
     /// 主机密钥策略必须显式传入：本地测试可用 `.acceptAny`，生产应由调用方做 pin 或弹窗确认。
     public func connect(hostKeyPolicy: HostKeyPolicy) throws {
         guard channel == nil else { throw SSHError.connectFailed("连接已存在") }
+        SSHConfigOptInState.shared.recordPureSwiftSession()
         let authDelegate = try makeUserAuthDelegate()
         let serverAuthDelegate = HostKeyValidationDelegate(policy: hostKeyPolicy)
 
@@ -126,6 +137,7 @@ public final class SSHConnection {
         }
         channel = nil
         isHandshakeComplete = false
+        SSHConfigOptInState.shared.clearPureSwiftIfCurrent()
     }
 
     /// 在当前连接上创建 SSH session 子通道（认证完成后调用）。
@@ -173,6 +185,7 @@ public final class SSHConnection {
             }
             let keys = try client.listKeys()
             let signer = SSHAgentSigner(client: client)
+            signer.onStateChange = onAgentSigningState
             let offers = Self.agentAuthOffers(signer: signer, keys: keys)
             guard !offers.isEmpty else {
                 throw SSHError.authenticationFailed("ssh-agent 中没有可用于公钥认证的密钥")

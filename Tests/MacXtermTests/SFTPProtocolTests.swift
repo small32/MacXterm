@@ -196,3 +196,40 @@ final class LocalSftpClientTests: XCTestCase {
         } catch { /* expected */ }
     }
 }
+
+
+final class SftpResumePrefixTests: XCTestCase {
+    func testPartialPrefixMatchesExactPrefixAndRejectsMismatch() throws {
+        let source = Data("0123456789abcdef".utf8)
+        XCTAssertTrue(SftpPartialPrefix.matches(localData: source, remotePrefix: Data("012345".utf8)))
+        XCTAssertFalse(SftpPartialPrefix.matches(localData: source, remotePrefix: Data("01234X".utf8)))
+        XCTAssertFalse(SftpPartialPrefix.matches(localData: source, remotePrefix: Data("0123456789abcdef0".utf8)))
+        XCTAssertTrue(SftpPartialPrefix.matches(localData: source, remotePrefix: Data("6789".utf8), offset: 6))
+        XCTAssertEqual(SftpResumeVerification.prefixVerified.message, "已核对续传前缀内容（未校验整文件）")
+        XCTAssertTrue(SftpResumeVerification.prefixMismatchRestarted.message.contains("从头传输"))
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sftp-prefix-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("part")
+        try source.write(to: file)
+        XCTAssertTrue(SftpPartialPrefix.matches(localURL: file, remotePrefix: Data("012345".utf8)))
+        XCTAssertFalse(SftpPartialPrefix.matches(localURL: file, remotePrefix: Data("XXXXXX".utf8)))
+    }
+}
+
+
+final class SftpPinnedHostKeyDisplayTests: XCTestCase {
+    func testPinnedPolicyWithoutInteractiveCallbackAcceptsOnlyMatchingFingerprints() {
+        let client = RemoteSftpClient(config: SftpConfig(host: "10.0.0.1", user: "user"))
+        client.hostKeyConfirmation = nil
+        client.hostKeyPolicy = .pinned(fingerprints: ["SHA256:MATCH"])
+        let display = "10.0.0.1 ssh-ed25519 SHA256:MATCH\n10.0.0.1:2222 ssh-ed25519 SHA256:MATCH"
+        XCTAssertTrue(client.confirmSystemHostKeyDisplay(display))
+        XCTAssertFalse(client.confirmSystemHostKeyDisplay("10.0.0.1 ssh-ed25519 SHA256:OTHER"))
+        client.hostKeyPolicy = .acceptAny
+        XCTAssertTrue(client.confirmSystemHostKeyDisplay("10.0.0.1 ssh-ed25519 SHA256:OTHER"))
+        client.hostKeyPolicy = .custom { _ in true }
+        XCTAssertFalse(client.confirmSystemHostKeyDisplay(display))
+    }
+}

@@ -83,6 +83,17 @@ public final class RDPCertificateExceptions: @unchecked Sendable {
         return entries[Self.key(host: host, port: port)] != nil
     }
 
+    /// 已记住的例外是否仍对应当前服务器证书指纹（大小写与冒号格式规范化）。
+    public func matches(host: String, port: UInt16, fingerprint: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let entry = entries[Self.key(host: host, port: port)] else { return false }
+        return Self.normalize(entry.fingerprint) == Self.normalize(fingerprint)
+    }
+
+    static func normalize(_ fingerprint: String) -> String {
+        fingerprint.lowercased().filter { $0 != ":" && !$0.isWhitespace }
+    }
+
     /// 记住跳过：同一主机+端口的指纹被替换为最新值。
     /// 写入前以磁盘内容为准合并，避免多个实例互相覆盖对方的条目。
     public func skip(host: String, port: UInt16, fingerprint: String) throws {

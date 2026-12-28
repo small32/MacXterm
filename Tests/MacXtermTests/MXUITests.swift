@@ -483,6 +483,82 @@ final class MXUITests: XCTestCase {
 
     // MARK: - MXStatusBarView
 
+    func testStatusBarActionIsClickableAndDoesNotOverlapTerminal() {
+        let bar = MXStatusBarView(frame: NSRect(x: 0, y: 0, width: 600, height: MXMetrics.statusBarHeight))
+        bar.statusText = "ZModem 接收完成：file.bin"
+        bar.detailText = "120×32 · 0 个会话 · 深色"
+        bar.actionTitle = "在 Finder 中显示"
+        var clicked = 0
+        bar.onAction = { clicked += 1 }
+        drawOffscreen(bar)
+        // 动作按钮在状态栏右侧（detailText 左移后仍保留）；扫描右侧区域找到可命中点。
+        var hitPoint: NSPoint?
+        for x in stride(from: bar.bounds.maxX - 16, through: bar.bounds.midX, by: -4) {
+            let probe = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: x, y: 12),
+                                           modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                           context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+            let before = clicked
+            bar.mouseDown(with: probe)
+            if clicked > before { hitPoint = NSPoint(x: x, y: 12); break }
+        }
+        XCTAssertNotNil(hitPoint, "状态栏右侧动作文字应可点击")
+        XCTAssertEqual(clicked, 1)
+        bar.actionTitle = nil
+        // 即使尚未重绘，旧动作命中区也必须立即失效。
+        let event = NSEvent.mouseEvent(with: .leftMouseDown, location: hitPoint ?? NSPoint(x: 580, y: 12),
+                                       modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                       context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        bar.mouseDown(with: event)
+        XCTAssertEqual(clicked, 1, "无动作时不触发，即使尚未重绘")
+        drawOffscreen(bar)
+        bar.mouseDown(with: event)
+        XCTAssertEqual(clicked, 1, "重绘后旧命中区不得残留")
+    }
+
+    func testStatusBarTruncatesLongStatusAndDetailInNarrowWindow() {
+        let longStatus = "ZModem 串口接收完成：" + String(repeating: "很长的文件名", count: 20)
+        let longDetail = "120×32 · /very/long/path/" + String(repeating: "segment/", count: 20) + "final-file.bin"
+        for width in [CGFloat(220), 320, 600] {
+            for mode in [MXThemeMode.dark, .light] {
+                MXTheme.mode = mode
+                let bar = MXStatusBarView(frame: NSRect(x: 0, y: 0, width: width, height: MXMetrics.statusBarHeight))
+                bar.statusText = longStatus
+                bar.detailText = longDetail
+                bar.actionTitle = "在 Finder 中显示"
+                bar.applyTheme()
+                drawOffscreen(bar)
+                XCTAssertGreaterThan(bar.actionRect.width, 0)
+                XCTAssertLessThanOrEqual(bar.actionRect.maxX, width - 4, "动作按钮必须留在状态栏内")
+                XCTAssertGreaterThanOrEqual(bar.actionRect.minX, 8)
+            }
+        }
+        MXTheme.mode = .dark
+    }
+
+    func testTransferHistoryKeepsNewestAndExposesRevealRetry() {
+        let history = MXTransferHistory()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mx-transfer-" + UUID().uuidString)
+        let file = dir.appendingPathComponent("a.bin")
+        for i in 0..<35 {
+            history.add(MXTransferRecord(direction: i == 0 ? .zmodemSend : .zmodemReceive,
+                                         phase: i == 0 ? .failed : .completed,
+                                         fileName: "a.bin", destination: "user@10.0.0.1",
+                                         transferredBytes: i, files: [file]))
+        }
+        XCTAssertEqual(history.records.count, MXTransferHistory.maxRecords)
+        let newest = try? XCTUnwrap(history.records.first)
+        XCTAssertEqual(newest?.transferredBytes, 34)
+        XCTAssertTrue(newest?.canReveal == true)
+        XCTAssertFalse(newest?.canRetrySend == true)
+        let failed = MXTransferRecord(direction: .zmodemSend, phase: .cancelled,
+                                      fileName: "a.bin", destination: "本地终端",
+                                      transferredBytes: 0, files: [file])
+        XCTAssertTrue(failed.canRetrySend)
+        XCTAssertTrue(failed.menuTitle.contains("ZModem 发送"))
+        history.clear()
+        XCTAssertTrue(history.records.isEmpty)
+    }
+
     func testStatusBarDrawsAcrossThemesWithoutCrash() {
         let bar = MXStatusBarView(frame: NSRect(x: 0, y: 0, width: 600, height: MXMetrics.statusBarHeight))
         bar.statusText = "就绪"

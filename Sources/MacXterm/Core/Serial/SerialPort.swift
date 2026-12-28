@@ -35,7 +35,7 @@ struct SerialConfiguration: Equatable, Sendable {
     }
 }
 
-final class SerialPort {
+final class SerialPort: @unchecked Sendable {
     enum Error: Swift.Error, Equatable {
         case invalidPath, invalidConfiguration, closed, system(Int32)
     }
@@ -106,6 +106,30 @@ final class SerialPort {
             failure = error
             source.cancel()
         }
+    }
+
+    /// 非阻塞端口上写满整帧：EAGAIN 时用 poll(POLLOUT) 等待，直到全部写出、端口关闭或超时。
+    /// ZModem 二进制帧不能容忍部分写被静默丢弃。
+    func writeAll(_ data: Data, timeout: TimeInterval = 5) -> Bool {
+        guard !data.isEmpty else { return true }
+        let deadline = Date().addingTimeInterval(max(0.1, timeout))
+        var offset = 0
+        while offset < data.count {
+            guard isOpen else { return false }
+            do {
+                let written = try write(Data(data[offset...]))
+                if written > 0 {
+                    offset += written
+                    continue
+                }
+            } catch {
+                return false
+            }
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let waitMs = Int32(max(1, min(200, deadline.timeIntervalSinceNow * 1000)))
+            if poll(&pfd, 1, waitMs) <= 0 && Date() >= deadline { return false }
+        }
+        return true
     }
 
     /// Nonblocking; retry the unwritten suffix when the device is ready.

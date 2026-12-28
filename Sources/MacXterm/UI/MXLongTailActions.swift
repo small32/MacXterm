@@ -513,6 +513,11 @@ public final class MXSerialPanelController: MXLongTailPanelController {
     private let flowPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let loopbackCheck = NSButton(checkboxWithTitle: "我已确认 TX–RX 回环接线正确",
                                          target: nil, action: nil)
+    private let zModemCheck = NSButton(checkboxWithTitle: "启用 ZModem 自动接管（需本机 lrzsz）",
+                                       target: nil, action: nil)
+    private var zModemBridge: ZModemSerialBridge?
+    private var zModemTimer: DispatchSourceTimer?
+    private let zModemWriteQueue = DispatchQueue(label: "MacXterm.Serial.ZModemWrite", qos: .userInitiated)
     private let sendField = mxField("回环测试数据（可选）", width: 260)
     private let outputView = NSTextView()
     private let statusLabel = mxLabel("未打开设备", size: 11, color: MXTheme.palette.secondary)
@@ -557,6 +562,7 @@ public final class MXSerialPanelController: MXLongTailPanelController {
                    mxLabel("校验", size: 11), parityPopup,
                    mxLabel("流控", size: 11), flowPopup]),
             loopbackCheck,
+            zModemCheck,
             mxRow([openButton, closeButton, sendField,
                    mxButton("发送", target: self, action: #selector(sendTest))]),
             scroll,
@@ -592,6 +598,7 @@ public final class MXSerialPanelController: MXLongTailPanelController {
         openButton.isEnabled = port == nil && hasDevice && confirmed
         closeButton.isEnabled = port != nil
         sendField.isEnabled = port != nil
+        zModemCheck.isEnabled = port == nil
     }
 
     private func selectedConfiguration() -> SerialConfiguration {
@@ -625,25 +632,78 @@ public final class MXSerialPanelController: MXLongTailPanelController {
         let path = devices[devicePopup.indexOfSelectedItem - 1]
         let config = selectedConfiguration()
         do {
+            let bridge: ZModemSerialBridge?
+            if zModemCheck.state == .on {
+                var autoConfig = ZModemAutoConfiguration()
+                autoConfig.receiveDirectory = { try ZModemAutoSession.defaultReceiveDirectory() }
+                autoConfig.sendAuthorization = { ZModemSendSourceStore.shared.firstValidAuthorization() }
+                autoConfig.commitSendAuthorization = { ZModemSendSourceStore.shared.consumeAuthorization($0) }
+                autoConfig.restoreSendAuthorization = { ZModemSendSourceStore.shared.restoreAuthorization($0) }
+                bridge = ZModemSerialBridge(
+                    writeToSerial: { [weak self] data in
+                        guard let self, let port = self.port else { return false }
+                        // 在专用串行队列写满整帧，避免低波特率 EAGAIN 截断 ZMODEM 二进制或阻塞 UI。
+                        self.zModemWriteQueue.async { _ = port.writeAll(data) }
+                        return true
+                    },
+                    onTerminal: { [weak self] data in
+                        DispatchQueue.main.async { self?.appendOutput(data) }
+                    },
+                    onStatus: { [weak self] text in
+                        DispatchQueue.main.async { self?.setStatus(text) }
+                    },
+                    configuration: autoConfig
+                )
+            } else {
+                bridge = nil
+            }
+            zModemBridge = bridge
             port = try SerialPort(path: path, configuration: config,
                                   onOutput: { [weak self] data in
-                DispatchQueue.main.async { self?.appendOutput(data) }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if let bridge = self.zModemBridge { bridge.accept(data) }
+                    else { self.appendOutput(data) }
+                }
             }, onClose: { [weak self] error in
                 DispatchQueue.main.async {
+                    self?.stopZModemBridge()
                     self?.port = nil
                     self?.updateControls()
                     self?.setStatus(error == nil ? "串口已关闭" : "串口异常关闭：\(error!.localizedDescription)")
                 }
             })
-            setStatus("已打开 \(path) · \(config.baudRate) baud")
+            if bridge != nil { startZModemBridgeTimer() }
+            setStatus("已打开 \(path) · \(config.baudRate) baud\(bridge == nil ? "" : " · ZModem 自动接管已启用")")
             updateControls()
         } catch {
             setStatus("打开失败：\(error.localizedDescription)")
         }
     }
 
+    private func startZModemBridgeTimer() {
+        stopZModemBridgeTimer()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 0.2, repeating: 0.2)
+        timer.setEventHandler { [weak self] in self?.zModemBridge?.expireTailIfNeeded() }
+        zModemTimer = timer
+        timer.resume()
+    }
+
+    private func stopZModemBridgeTimer() {
+        zModemTimer?.cancel()
+        zModemTimer = nil
+    }
+
+    private func stopZModemBridge() {
+        stopZModemBridgeTimer()
+        zModemBridge?.cancel()
+        zModemBridge = nil
+    }
+
     @objc private func closePort() {
         let wasOpen = port != nil
+        stopZModemBridge()
         port?.close()
         port = nil
         updateControls()
@@ -825,6 +885,13 @@ public final class MXZModemPanelController: MXLongTailPanelController {
     private let handlerBox = MXPeerHandlerBox()
     private var runner: MXZModemRunner?
     public var onStatus: ((String) -> Void)?
+    /// 当前目标终端窗格（与发送授权绑定）；宿主在 showZModem 时传入，nil 时选择只回填路径不授权。
+    public var targetPaneID: UUID?
+    public var targetDestination: String = "本地终端"
+    /// 面板选择发送文件后通知宿主记录该窗格的确认候选（仅用于之后授权过期/消费后的重新确认，不构成授权）。
+    public var onSendFileSelected: ((UUID, URL) -> Void)?
+    /// 供测试注入授权存储；生产为 shared。
+    var sendStore: ZModemSendSourceStore = .shared
 
     private let modePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let localField = mxField("/path/to/local/file（发送）或目录（接收）", width: 380)
@@ -939,8 +1006,10 @@ public final class MXZModemPanelController: MXLongTailPanelController {
         }
         guard let url = selected else { return }
         localField.stringValue = url.path
-        if sendsFile && url.isFileURL {
-            ZModemSendSourceStore.shared.pendingSendFile = url
+        if sendsFile && url.isFileURL, let paneID = targetPaneID {
+            // 只授权给当前选中的终端窗格（短期、一次性），其他标签/分屏/主机不会收到该文件。
+            sendStore.authorize(paneID: paneID, file: url, destination: targetDestination)
+            onSendFileSelected?(paneID, url)
         }
     }
 
@@ -987,9 +1056,7 @@ public final class MXZModemPanelController: MXLongTailPanelController {
             progressLabel.stringValue = "传输中…"
             setStatus("已启动 \(remoteField.stringValue) 对应的 ZModem 传输")
             runner?.start()
-            if case .send(let file) = direction {
-                ZModemSendSourceStore.shared.pendingSendFile = file
-            }
+            // 手工/面板直连发送不授予任何终端自动发送权限；发送文件仅存在于本次面板会话。
         } catch {
             setStatus("启动失败：\(error.localizedDescription)")
         }
@@ -1042,7 +1109,11 @@ public final class MXZModemPanelController: MXLongTailPanelController {
         handler(Data(bytes))
     }
 
-    public override func panelWillClose() { cancelTransfer() }
+    public override func panelWillClose() {
+        cancelTransfer()
+        // 关闭面板/窗口即撤销该窗格尚未消费的授权，避免旧选择在后台继续可用。
+        if let paneID = targetPaneID { sendStore.revoke(paneID: paneID) }
+    }
 }
 
 // MARK: - VNC 视图控制器
@@ -1413,8 +1484,12 @@ public final class MXLongTailActions {
 
     @discardableResult
     public func showZModem(from window: NSWindow?,
-                           transport: MXZModemTransport? = nil) -> MXZModemPanelController {
+                           transport: MXZModemTransport? = nil,
+                           targetPaneID: UUID? = nil,
+                           targetDestination: String = "本地终端") -> MXZModemPanelController {
         let controller = MXZModemPanelController(from: window, transport: transport)
+        controller.targetPaneID = targetPaneID
+        controller.targetDestination = targetDestination
         controller.present(from: window)
         return controller
     }

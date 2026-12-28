@@ -639,6 +639,12 @@ final class PureSwiftSSHAuthTests: XCTestCase {
         defer { try? group.syncShutdownGracefully() }
         let loop = group.next()
         let signer = SSHAgentSigner(client: SSHAgentClient(socketPath: socketPath, timeout: 10), timeout: 10)
+        let states = TestValueBox<[SSHAgentSignState]>([])
+        let stateSemaphore = DispatchSemaphore(value: 0)
+        signer.onStateChange = { state in
+            states.update { $0.append(state) }
+            if case .cancelled = state { stateSemaphore.signal() }
+        }
         let resultBox = TestValueBox<Result<Data, Error>?>(nil)
         let resultSemaphore = DispatchSemaphore(value: 0)
         let completionCount = TestValueBox(0)
@@ -672,6 +678,9 @@ final class PureSwiftSSHAuthTests: XCTestCase {
         let settleSemaphore = DispatchSemaphore(value: 0)
         _ = loop.scheduleTask(in: .milliseconds(120)) { settleSemaphore.signal() }
         XCTAssertTrue(settleSemaphore.wait(timeout: .now() + 1) == .success)
+        XCTAssertTrue(stateSemaphore.wait(timeout: .now() + 1) == .success, "取消应发布 cancelled 状态")
+        XCTAssertEqual(states.value.first, .waiting(keyCount: 1, algorithm: "ssh-ed25519"))
+        XCTAssertEqual(states.value.last, .cancelled)
         XCTAssertEqual(completionCount.value, 1, "取消后迟到的结果不得再次完成 promise")
     }
 

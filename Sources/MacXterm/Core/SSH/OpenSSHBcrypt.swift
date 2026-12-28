@@ -16,6 +16,9 @@ enum OpenSSHBcrypt {
         case aes128cbc = "aes128-cbc"
         case aes192cbc = "aes192-cbc"
         case aes256cbc = "aes256-cbc"
+        case des3CBC = "3des-cbc"
+        case aes128GCM = "aes128-gcm@openssh.com"
+        case aes256GCM = "aes256-gcm@openssh.com"
 
         init?(name: String) {
             self.init(rawValue: name)
@@ -23,18 +26,33 @@ enum OpenSSHBcrypt {
 
         var keyLength: Int {
             switch self {
-            case .aes128ctr, .aes128cbc: return 16
-            case .aes192ctr, .aes192cbc: return 24
-            case .aes256ctr, .aes256cbc: return 32
+            case .aes128ctr, .aes128cbc, .aes128GCM: return 16
+            case .aes192ctr, .aes192cbc, .des3CBC: return 24
+            case .aes256ctr, .aes256cbc, .aes256GCM: return 32
             }
         }
 
-        var ivLength: Int { 16 }
+        var ivLength: Int {
+            switch self {
+            case .des3CBC: return 8
+            case .aes128GCM, .aes256GCM: return 12
+            default: return 16
+            }
+        }
+
+        var blockSize: Int { self == .des3CBC ? 8 : 16 }
 
         var usesCBC: Bool {
             switch self {
-            case .aes128cbc, .aes192cbc, .aes256cbc: return true
-            case .aes128ctr, .aes192ctr, .aes256ctr: return false
+            case .aes128cbc, .aes192cbc, .aes256cbc, .des3CBC: return true
+            case .aes128ctr, .aes192ctr, .aes256ctr, .aes128GCM, .aes256GCM: return false
+            }
+        }
+
+        var usesGCM: Bool {
+            switch self {
+            case .aes128GCM, .aes256GCM: return true
+            default: return false
             }
         }
 
@@ -102,14 +120,69 @@ enum OpenSSHBcrypt {
                                       keyLength: cipher.derivedKeyLength)
         let key = Data(derived[0..<cipher.keyLength])
         let iv = Data(derived[cipher.keyLength..<cipher.derivedKeyLength])
+        if cipher == .des3CBC {
+            let raw = try des3CBCDecrypt(key: key, iv: iv, data: ciphertext)
+            return pkcs7Unpadded(raw, blockSize: cipher.blockSize) ?? raw
+        }
         if cipher.usesCBC {
             let raw = try aesCBCDecryptRaw(key: key, iv: iv, data: ciphertext)
             // 实测 OpenSSH 10.5p1 的 ssh-keygen 生成的 aes*-cbc 私钥尾部为 OpenSSH 填充（如 01 02 … 08），
             // 并不是 PKCS#7；严格只接受 PKCS#7 会拒绝真实密钥。合法 PKCS#7 仍被校验并去除，其他尾部
             // 由 parsePrivateBlock 的 checkint 校验口令后按 OpenSSH 规则忽略，错误口令依旧明确报错。
-            return pkcs7Unpadded(raw) ?? raw
+            return pkcs7Unpadded(raw, blockSize: cipher.blockSize) ?? raw
+        }
+        if cipher.usesGCM {
+            return try aesGCMDecrypt(key: key, iv: iv, data: ciphertext)
         }
         return try aesCTR(key: key, iv: iv, data: ciphertext)
+    }
+
+    /// OpenSSH aes*-gcm@openssh.com 私钥：bcrypt_pbkdf 派生 key(16/32) || iv(12)，
+    /// 密文段为 ciphertext || 16 字节 GCM tag；GCM nonce 直接使用派生 iv（不做 IV_GEN 递增）。
+    static func aesGCMDecrypt(key: Data, iv: Data, data: Data) throws -> Data {
+        guard [16, 32].contains(key.count), iv.count == 12 else {
+            throw SSHError.keyLoadFailed("AES-GCM 参数无效：key 需 16/32 字节、iv 需 12 字节")
+        }
+        guard data.count > 16 else {
+            throw SSHError.keyLoadFailed("AES-GCM 私钥段长度无效")
+        }
+        do {
+            let box = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: iv),
+                                            ciphertext: data.prefix(data.count - 16),
+                                            tag: data.suffix(16))
+            return Data(try AES.GCM.open(box, using: SymmetricKey(data: key)))
+        } catch {
+            throw SSHError.keyLoadFailed("私钥口令错误：AES-GCM 认证失败（口令不正确或私钥已损坏）")
+        }
+    }
+
+    /// 3DES-CBC（OpenSSH 私钥 blockSize=8，iv=8；尾部填充兼容 OpenSSH 规则）。
+    static func des3CBCDecrypt(key: Data, iv: Data, data: Data) throws -> Data {
+        let blockSize = 8
+        guard key.count == 24, iv.count == 8 else {
+            throw SSHError.keyLoadFailed("3DES-CBC 参数无效：key 需 24 字节、iv 需 8 字节")
+        }
+        guard !data.isEmpty, data.count % blockSize == 0 else {
+            throw SSHError.keyLoadFailed("3DES-CBC 解密失败：密文长度无效")
+        }
+        var output = [UInt8](repeating: 0, count: data.count + blockSize)
+        var moved = 0
+        let status = data.withUnsafeBytes { inputBuffer in
+            iv.withUnsafeBytes { ivBuffer in
+                key.withUnsafeBytes { keyBuffer in
+                    output.withUnsafeMutableBytes { outBuffer in
+                        CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithm3DES), CCOptions(0),
+                                keyBuffer.baseAddress, key.count, ivBuffer.baseAddress,
+                                inputBuffer.baseAddress, data.count,
+                                outBuffer.baseAddress, outBuffer.count, &moved)
+                    }
+                }
+            }
+        }
+        guard status == kCCSuccess, moved == data.count else {
+            throw SSHError.keyLoadFailed("3DES-CBC 解密失败（状态码 \(status)）")
+        }
+        return Data(output[0..<moved])
     }
 
     // MARK: - AES-CTR / AES-CBC
@@ -173,7 +246,7 @@ enum OpenSSHBcrypt {
     /// 注意：真实 OpenSSH 私钥的 CBC 尾部填充通常不是 PKCS#7，`decryptPrivateKeyBlock` 对那种情况走兼容路径。
     static func aesCBCPKCS7Decrypt(key: Data, iv: Data, data: Data) throws -> Data {
         let raw = try aesCBCDecryptRaw(key: key, iv: iv, data: data)
-        guard let plain = pkcs7Unpadded(raw) else {
+        guard let plain = pkcs7Unpadded(raw, blockSize: 16) else {
             // 错误口令经 CBC 解密后通常会得到非法 PKCS#7 填充；此文案明确归因于口令且不触发系统回退。
             throw SSHError.keyLoadFailed("私钥口令错误：PKCS#7 填充无效（口令不正确或私钥已损坏）")
         }
@@ -211,9 +284,8 @@ enum OpenSSHBcrypt {
     }
 
     /// 严格校验 PKCS#7 并返回去填充后的明文；填充非法返回 nil。
-    private static func pkcs7Unpadded(_ raw: Data) -> Data? {
-        let blockSize = 16
-        guard !raw.isEmpty else { return nil }
+    private static func pkcs7Unpadded(_ raw: Data, blockSize: Int) -> Data? {
+        guard !raw.isEmpty, blockSize > 0 else { return nil }
         let bytes = [UInt8](raw)
         let paddingLength = Int(bytes[bytes.count - 1])
         guard paddingLength >= 1, paddingLength <= blockSize, paddingLength <= bytes.count else { return nil }

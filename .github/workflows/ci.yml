@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Swift build and unit tests (macOS)
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Build
+        run: swift build
+
+      - name: Run core unit tests
+        run: |
+          # 仅 Command Line Tools 环境没有 XCTest 模块；仓库内兼容驱动链接全部测试源与 .build 产物。
+          # 需要本机 lrzsz、隔离 sshd、FreeRDP 与物理串口的集成测试自动跳过；单元测试必须全部通过。
+          python3 scripts/run-xctest-compat.py 2>&1 | tee /tmp/macxterm-test.log
+          status=${PIPESTATUS[0]}
+          grep -Eq '^TOTAL [0-9]+ SKIPPED [0-9]+ FAILURES 0$' /tmp/macxterm-test.log
+          exit "$status"
+
+      - name: Release self-check for built products
+        if: always()
+        run: |
+          if [ -x .build/debug/MacXterm ]; then
+            lipo -archs .build/debug/MacXterm
+          fi

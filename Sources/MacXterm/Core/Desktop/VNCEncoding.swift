@@ -30,8 +30,9 @@ enum VNCEncodingID {
     static let copyRect: Int32 = 1
     static let hextile: Int32 = 5
     static let tight: Int32 = 7
+    static let tightPNG: Int32 = -260
     static let zrle: Int32 = 16
-    static let preferred: [Int32] = [tight, zrle, hextile, copyRect, raw]
+    static let preferred: [Int32] = [tight, tightPNG, zrle, hextile, copyRect, raw]
 
     static var setEncodingsMessage: [UInt8] {
         var bytes: [UInt8] = [2, 0, UInt8((preferred.count >> 8) & 0xff), UInt8(preferred.count & 0xff)]
@@ -176,6 +177,7 @@ struct VNCPixelFormat: Equatable {
 /// 同时支持内存字节数组（单元测试）与按需从连接读取（真实 RFB 流）。
 struct VNCByteReader {
     private var storage: [UInt8] = []
+    private var pushback: [UInt8] = []
     private var offset = 0
     private let stream: ((Int) throws -> [UInt8])?
 
@@ -198,6 +200,13 @@ struct VNCByteReader {
     mutating func read(_ count: Int) throws -> [UInt8] {
         guard count >= 0 else { throw DesktopError.invalidFrame }
         if count == 0 { return [] }
+        if !pushback.isEmpty {
+            let take = min(count, pushback.count)
+            let head = Array(pushback.prefix(take))
+            pushback.removeFirst(take)
+            if take == count { return head }
+            return head + (try read(count - take))
+        }
         if let stream {
             let bytes = try stream(count)
             guard bytes.count == count else { throw DesktopError.invalidFrame }
@@ -209,7 +218,14 @@ struct VNCByteReader {
         return result
     }
 
+    /// 把已读字节退回流前端，供 Tight 子编码按内容区分 PNG 与原始数据。
+    mutating func pushBack(_ bytes: [UInt8]) {
+        guard !bytes.isEmpty else { return }
+        pushback.insert(contentsOf: bytes, at: 0)
+    }
+
     mutating func readByte() throws -> UInt8 {
+        if !pushback.isEmpty { return pushback.removeFirst() }
         if stream == nil {
             guard offset < storage.count else { throw DesktopError.invalidFrame }
             let byte = storage[offset]
@@ -756,6 +772,18 @@ final class VNCEncodingDecoder {
         return pixels
     }
 
+    /// 使用 ImageIO 按 EXIF 方向真实旋转/转置像素；仅在方向 2…8 时请求变换。
+    private static func applyingEXIFOrientation(_ source: CGImageSource, orientation: Int,
+                                                maxEdge: Int) -> CGImage? {
+        guard orientation != 1 else { return CGImageSourceCreateImageAtIndex(source, 0, nil) }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxEdge
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
+
     private func decodeTightJPEG(_ jpeg: [UInt8], w: Int, h: Int) throws -> [UInt8] {
         guard !jpeg.isEmpty, let source = CGImageSourceCreateWithData(Data(jpeg) as CFData, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
@@ -780,9 +808,46 @@ final class VNCEncodingDecoder {
               sourceWidth <= Int64(w) * ratio, sourceHeight <= Int64(h) * ratio else {
             throw DesktopError.invalidFrame
         }
-        guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil), image.width > 0, image.height > 0,
+        guard let image = Self.applyingEXIFOrientation(source, orientation: orientation, maxEdge: Int(maxEdge)),
+              image.width > 0, image.height > 0,
               Int64(image.width) <= maxEdge, Int64(image.height) <= maxEdge,
               Int64(image.width) <= maxPixels / Int64(image.height) else {
+            throw DesktopError.invalidFrame
+        }
+        var pixels = [UInt8](repeating: 255, count: w * h * 4)
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let drawn = pixels.withUnsafeMutableBytes { raw -> Bool in
+            guard let context = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                                          bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: bitmapInfo) else { return false }
+            context.setBlendMode(.copy)
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard drawn else { throw DesktopError.invalidFrame }
+        for i in stride(from: 3, to: pixels.count, by: 4) { pixels[i] = 255 }
+        return pixels
+    }
+
+    private func decodeTightPNG(_ png: [UInt8], w: Int, h: Int) throws -> [UInt8] {
+        let signature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        guard png.starts(with: signature), let source = CGImageSourceCreateWithData(Data(png) as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let pixelWidth = properties[kCGImagePropertyPixelWidth] as? NSNumber,
+              let pixelHeight = properties[kCGImagePropertyPixelHeight] as? NSNumber else {
+            throw DesktopError.invalidFrame
+        }
+        let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let swaps = (5...8).contains(orientation)
+        let sourceWidth = swaps ? pixelHeight.int64Value : pixelWidth.int64Value
+        let sourceHeight = swaps ? pixelWidth.int64Value : pixelHeight.int64Value
+        guard sourceWidth > 0, sourceHeight > 0,
+              sourceWidth <= Int64(maxJPEGSourcePixels) / sourceHeight,
+              sourceWidth <= Int64(maxJPEGSourceEdge), sourceHeight <= Int64(maxJPEGSourceEdge),
+              sourceWidth <= Int64(w) * Int64(maxJPEGSourceToTargetRatio),
+              sourceHeight <= Int64(h) * Int64(maxJPEGSourceToTargetRatio),
+              let image = Self.applyingEXIFOrientation(source, orientation: orientation, maxEdge: Int(maxJPEGSourceEdge)) else {
             throw DesktopError.invalidFrame
         }
         var pixels = [UInt8](repeating: 255, count: w * h * 4)
@@ -821,6 +886,29 @@ final class VNCEncodingDecoder {
             let pixels = try decodeTightJPEG(jpeg, w: w, h: h)
             blit(pixels, x: x, y: y, w: w, h: h, fb: fb)
             return
+        }
+        if mode == 0x0A {
+            // Tight PNG（协商 -260 时为 PNG；兼容旧解码器对 0x0A 作为无 zlib 原始像素的用法）。
+            let length = try readCompactLength(reader: &reader)
+            let head = try reader.read(min(length, 8))
+            let signature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+            if length >= signature.count && head.starts(with: signature) {
+                guard length > head.count else { throw DesktopError.invalidFrame }
+                let rest = try reader.read(length - head.count)
+                let pixels = try decodeTightPNG(head + rest, w: w, h: h)
+                blit(pixels, x: x, y: y, w: w, h: h, fb: fb)
+                return
+            }
+            // 非 PNG：退回长度头和已读字节，按无 zlib 原始 TPIXEL 处理。
+            var lengthBytes = Data()
+            var n = length
+            repeat {
+                var byte = UInt8(n & 0x7F)
+                n >>= 7
+                if n > 0 { byte |= 0x80 }
+                lengthBytes.append(byte)
+            } while n > 0
+            reader.pushBack(Array(lengthBytes) + head)
         }
 
         let streamID: Int

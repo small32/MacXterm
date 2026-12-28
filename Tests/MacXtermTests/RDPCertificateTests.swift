@@ -82,6 +82,7 @@ final class RDPCertificateTests: XCTestCase {
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(sys.argv[2], sys.argv[3])
         srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind(('127.0.0.1', int(sys.argv[1])))
         srv.listen()
         (folder / 'ready').touch()
@@ -351,6 +352,96 @@ final class RDPCertificateTests: XCTestCase {
                                          exceptions: store, password: { "test value" })
         waitExit(second)
         XCTAssertEqual(second.exitStatus, 0)
+    }
+
+    func testChangedCertificateFingerprintInvalidatesRememberedException() async throws {
+        let dirA = try tempDir("certchange-a")
+        let dirB = try tempDir("certchange-b")
+        defer { try? FileManager.default.removeItem(atPath: dirA); try? FileManager.default.removeItem(atPath: dirB) }
+        try certificates(dir: dirA)
+        try certificates(dir: dirB)
+        let port = try freePort()
+        let serverA = try startRDPFixture(dir: dirA, port: port, mode: .normal)
+        defer { stopRDPFixture(serverA) }
+        let store = RDPCertificateExceptions(url: URL(fileURLWithPath: dirA)
+            .appendingPathComponent("rdp-certificate-exceptions.json"))
+        let clientA = try fakeClient(dir: dirA, host: "127.0.0.1", port: port, certArg: "/cert:ignore")
+        let infoA = try await RDPClient.probeCertificate(host: "127.0.0.1", port: port)
+        let first = try await RDPClient(endpoint: try endpoint(host: "127.0.0.1", port: port),
+                                        executable: clientA,
+                                        certificatePrompt: { _ in true },
+                                        exceptions: store, password: { "test value" })
+        waitExit(first)
+        XCTAssertEqual(first.exitStatus, 0)
+        XCTAssertTrue(store.matches(host: "127.0.0.1", port: port, fingerprint: infoA.sha256Fingerprint))
+        stopRDPFixture(serverA)
+
+        // 同一主机+端口换成新证书：旧例外不得静默沿用，必须重新提示。
+        let serverB = try startRDPFixture(dir: dirB, port: port, mode: .normal)
+        defer { stopRDPFixture(serverB) }
+        let infoB = try await RDPClient.probeCertificate(host: "127.0.0.1", port: port)
+        XCTAssertNotEqual(infoA.sha256Fingerprint, infoB.sha256Fingerprint, "两次生成的测试证书指纹应不同")
+        let clientB = try fakeClient(dir: dirB, host: "127.0.0.1", port: port, certArg: "/cert:ignore")
+        let asked = Flag()
+        do {
+            _ = try await RDPClient(endpoint: try endpoint(host: "127.0.0.1", port: port),
+                                    executable: clientB,
+                                    certificatePrompt: { _ in asked.set(); return false },
+                                    exceptions: store, password: { "test value" })
+            XCTFail("证书变更后拒绝必须抛 certificateRejected")
+        } catch let error as RDPError {
+            XCTAssertEqual(error, .certificateRejected)
+        }
+        XCTAssertTrue(asked.isSet, "证书指纹变化后应重新提示用户")
+        XCTAssertFalse(store.matches(host: "127.0.0.1", port: port, fingerprint: infoB.sha256Fingerprint),
+                       "拒绝新证书后不得记住新指纹")
+
+        // 用户重新接受新证书后，例外更新为新指纹；再次连接不再提示。
+        let accepted = try await RDPClient(endpoint: try endpoint(host: "127.0.0.1", port: port),
+                                           executable: clientB,
+                                           certificatePrompt: { _ in true },
+                                           exceptions: store, password: { "test value" })
+        waitExit(accepted)
+        XCTAssertEqual(accepted.exitStatus, 0)
+        XCTAssertTrue(store.matches(host: "127.0.0.1", port: port, fingerprint: infoB.sha256Fingerprint))
+        let third = try await RDPClient(endpoint: try endpoint(host: "127.0.0.1", port: port),
+                                        executable: clientB,
+                                        certificatePrompt: { _ in
+                                            XCTFail("新指纹已记住时不应再次提示"); return false
+                                        },
+                                        exceptions: store, password: { "test value" })
+        waitExit(third)
+        XCTAssertEqual(third.exitStatus, 0)
+    }
+
+    func testExceptionFileWriteFailureDoesNotBypassChangedCertificate() async throws {
+        let dir = try tempDir("readonly-exception")
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        try certificates(dir: dir)
+        let port = try freePort()
+        let server = try startRDPFixture(dir: dir, port: port, mode: .normal)
+        defer { stopRDPFixture(server) }
+        let roDir = URL(fileURLWithPath: dir).appendingPathComponent("readonly", isDirectory: true)
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: false)
+        let url = roDir.appendingPathComponent("rdp-certificate-exceptions.json")
+        // 预置一个不匹配当前证书的例外，并把目录设为只读，使原子写盘必然失败。
+        try #"{"entries":[{"host":"127.0.0.1","port":\#(port),"fingerprint":"aa:bb","skippedAt":"2026-01-01T00:00:00Z"}]}"#
+            .write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: roDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: roDir.path) }
+        let store = RDPCertificateExceptions(url: url)
+        XCTAssertTrue(store.isSkipped(host: "127.0.0.1", port: port))
+        let client = try fakeClient(dir: dir, host: "127.0.0.1", port: port, certArg: "/cert:ignore")
+        var prompted = false
+        do {
+            _ = try await RDPClient(endpoint: try endpoint(host: "127.0.0.1", port: port),
+                                    executable: client,
+                                    certificatePrompt: { _ in prompted = true; return true },
+                                    exceptions: store, password: { "test value" })
+            XCTFail("例外写盘失败时不得启动 /cert:ignore")
+        } catch {
+            XCTAssertFalse(prompted, "写盘失败应直接抛错，而不是进入证书确认分支")
+        }
     }
 
     func testPromptRejectDoesNotReadPasswordOrSpawn() async throws {

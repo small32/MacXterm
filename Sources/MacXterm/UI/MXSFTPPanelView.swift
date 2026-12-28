@@ -462,6 +462,11 @@ public final class MXSFTPPanelView: NSView {
         }
 
         let client = RemoteSftpClient(config: config)
+        client.onResumeVerification = { [weak self] verification in
+            let text = "SFTP 续传：\(verification.message)"
+            if Thread.isMainThread { self?.setStatus(text) }
+            else { DispatchQueue.main.async { self?.setStatus(text) } }
+        }
         let confirm = MXSSHReconnectController.defaultHostKeyConfirmation(host: trimmedHost)
         client.hostKeyPolicy = .custom { key in confirm(HostKeyFingerprint.sha256(of: key)) }
         client.hostKeyConfirmation = confirm
