@@ -24,6 +24,7 @@ public final class MXSFTPPanelView: NSView {
     public var isRemoteConnected: Bool { remoteClient?.isConnected ?? false }
 
     private let localClient = LocalSftpClient()
+    var makeRemoteClient: (SftpConfig) -> RemoteSftpClient = RemoteSftpClient.init(config:)
     private var remoteClient: RemoteSftpClient?
     private var activeRemoteClient: RemoteSftpClient?
     private var activeTask: Task<Void, any Error>?
@@ -281,18 +282,20 @@ public final class MXSFTPPanelView: NSView {
 
     private func updateControls() {
         let isRemote = mode == .remote
-        let connected = remoteClient?.isConnected ?? false
+        let connected = isRemoteConnected
+        let editable = remoteClient == nil && activeRemoteClient == nil
         modeControl.selectedSegment = isRemote ? 1 : 0
         for view in [hostField, portField, userField, keyPathField, agentCheck, connectButton] {
             view.isHidden = !isRemote
         }
-        agentCheck.isEnabled = !connected
+        agentCheck.isEnabled = editable
+        connectButton.isEnabled = editable || remoteClient != nil
         connectButton.title = connected ? "断开" : "连接"
         style(connectButton)
-        hostField.isEnabled = !connected
-        portField.isEnabled = !connected
-        userField.isEnabled = !connected
-        keyPathField.isEnabled = !connected
+        hostField.isEnabled = editable
+        portField.isEnabled = editable
+        userField.isEnabled = editable
+        keyPathField.isEnabled = editable
         cancelButton.isHidden = !busy
         downloadButton.isHidden = !isRemote
         mkdirButton.isHidden = !isRemote
@@ -340,6 +343,7 @@ public final class MXSFTPPanelView: NSView {
         sessionGeneration &+= 1
         let old = remoteClient
         remoteClient = nil
+        remotePath = "."
         finishBusy()
         // SSHConnection.close() 会同步等待 NIO closeFuture，不能在主线程断开。
         if let old { Task.detached { old.disconnect() } }
@@ -376,6 +380,7 @@ public final class MXSFTPPanelView: NSView {
     }
 
     public func prefill(host: String, port: UInt16, user: String?, sessionKey: String) {
+        guard remoteClient == nil, activeRemoteClient == nil else { return }
         hostField.stringValue = host
         portField.stringValue = String(port == 0 ? 22 : port)
         userField.stringValue = user ?? ""
@@ -401,11 +406,11 @@ public final class MXSFTPPanelView: NSView {
             keyPathField.stringValue = trimmedKeyPath
         }
         mode = .remote
+        cleanupRemote()
         hostField.stringValue = trimmedHost
         portField.stringValue = String(port == 0 ? 22 : port)
         userField.stringValue = trimmedUser
         updateControls()
-        cleanupRemote()
 
         let key = overrideKey ?? sessionKey
         let provider = overrideProvider ?? credentialProvider
@@ -461,7 +466,7 @@ public final class MXSFTPPanelView: NSView {
                                 retryCount: retryCount)
         }
 
-        let client = RemoteSftpClient(config: config)
+        let client = makeRemoteClient(config)
         client.onResumeVerification = { [weak self] verification in
             let text = "SFTP 续传：\(verification.message)"
             if Thread.isMainThread { self?.setStatus(text) }
@@ -474,8 +479,7 @@ public final class MXSFTPPanelView: NSView {
         let generation = sessionGeneration
         busy = true
         activeRemoteClient = client
-        cancelButton.isHidden = false
-        needsLayout = true
+        updateControls()
         setStatus("正在连接 SFTP \(trimmedUser)@\(trimmedHost)…")
         let task = Task.detached { try await client.connect() }
         activeTask = task
@@ -486,6 +490,7 @@ public final class MXSFTPPanelView: NSView {
             await MainActor.run {
                 guard self.sessionGeneration == generation else { return }
                 self.finishBusy()
+                self.updateControls()
                 if Self.isCancellation(error) {
                     self.setStatus("已取消 SFTP 连接")
                 } else {

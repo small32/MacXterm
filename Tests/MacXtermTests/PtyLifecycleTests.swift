@@ -51,10 +51,12 @@ final class PtyLifecycleTests: XCTestCase {
         guard let pid = session.processIdentifier else { XCTFail("Missing child"); return }
         session.write("trap '' TERM HUP; printf 'ready%s\\n' 123; while :; do read x; done\n")
         await assertPTYEvent({ String(decoding: output, as: UTF8.self).contains("ready123") })
+        let start = ContinuousClock.now
         exerciseConcurrentClose(session)
-        XCTAssertTrue(gone(pid))
-        await assertPTYEvent({ exits == 1 })
+        XCTAssertTrue(ContinuousClock.now - start < .milliseconds(180))
         XCTAssertNil(session.processIdentifier)
+        await assertPTYEvent({ exits == 1 })
+        XCTAssertTrue(gone(pid))
     }
 
     private func exerciseConcurrentClose(_ session: PtySession) {

@@ -82,9 +82,10 @@ public struct BookmarkRecord: Equatable, Hashable {
             while fields.count <= i { fields.append("") }
             fields[i] = value ?? ""
         }
-        if let h = host { set(1, h) }
-        if let p = port { set(2, String(p)) }
-        if let u = user { set(3, u) }
+        if let h = host, h != (self.host ?? "") { set(1, h) }
+        guard kind != .wsl else { return }
+        if let p = port, p != (self.port ?? 0) { set(2, String(p)) }
+        if let u = user, u != self.user { set(3, u) }
     }
 }
 

@@ -5,6 +5,7 @@ public final class MXTerminalView: NSView {
     public static let zModemStatusDidChange = Notification.Name("MXTerminalView.zModemStatusDidChange")
     public let screen = TermScreen(cols: 120, rows: 32)
     public var onInput: ((Data) -> Void)?
+    var onFocus: (() -> Void)?
     public var onResize: ((UInt16, UInt16) -> Void)?
     public var onZModemStatus: ((String) -> Void)?
     public private(set) var selectedText: String = ""
@@ -46,6 +47,7 @@ public final class MXTerminalView: NSView {
     }
     /// 最近一次已结束传输的文件路径，供“在 Finder 中显示”与完成提示定位。
     public private(set) var zModemLastCompletedFiles: [URL] = []
+    private(set) var zModemSourceFile: URL?
     private var activeZModem: ActiveZModem?
     private var zModemInboundScanner = ZModemInboundTerminationScanner()
     private var zModemKnownOutputPending = ZModemKnownOutputPending()
@@ -95,6 +97,12 @@ public final class MXTerminalView: NSView {
 
     public override var isFlipped: Bool { true }
     public override var acceptsFirstResponder: Bool { true }
+
+    public override func becomeFirstResponder() -> Bool {
+        guard super.becomeFirstResponder() else { return false }
+        onFocus?()
+        return true
+    }
 
     public override func viewWillMove(toSuperview newSuperview: NSView?) {
         if newSuperview == nil { abortZModemForTeardown() }
@@ -211,12 +219,16 @@ public final class MXTerminalView: NSView {
         let sendFile = direction == .send ? zModemConfiguration.pendingSendFile() : nil
         let sendAuthorization = direction == .send ? zModemSendAuthorization?() : nil
         let displayFile = sendFile ?? sendAuthorization?.file ?? (direction == .send ? zModemSendCandidate?() : nil)
+        zModemSourceFile = displayFile
         let destination = sendAuthorization?.destination ?? zModemDestination()
         var configuration = zModemConfiguration
         configuration.paneID = zModemPaneID
         configuration.destination = zModemDestination
         configuration.sendCandidate = zModemSendCandidate
-        configuration.sendAuthorization = zModemSendAuthorization
+        configuration.sendAuthorization = { [weak self] in
+            guard let current = self?.zModemSendAuthorization?(), current.file == displayFile else { return nil }
+            return current
+        }
         configuration.commitSendAuthorization = zModemCommitSendAuthorization
         configuration.restoreSendAuthorization = zModemRestoreSendAuthorization
         pendingZModemSendRequest = nil
@@ -649,20 +661,27 @@ public final class MXTerminalView: NSView {
         return NSColor(srgbRed: gray, green: gray, blue: gray, alpha: 1)
     }
 
+    func copySelection() {
+        guard !selectedText.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(selectedText, forType: .string)
+    }
+
+    func pasteClipboard() {
+        clearSelection()
+        if let text = NSPasteboard.general.string(forType: .string) {
+            sendUserInput(Data(text.utf8))
+        }
+    }
+
     public override func keyDown(with event: NSEvent) {
         if event.modifierFlags.contains(.command) {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "v":
-                clearSelection()
-                if let text = NSPasteboard.general.string(forType: .string) {
-                    sendUserInput(Data(text.utf8))
-                }
+                pasteClipboard()
                 return
             case "c":
-                if !selectedText.isEmpty {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(selectedText, forType: .string)
-                }
+                copySelection()
                 return
             default:
                 break

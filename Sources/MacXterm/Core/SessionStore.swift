@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct ParseWarning: Equatable, Hashable {
@@ -210,6 +211,25 @@ public struct SessionStore: Equatable, Hashable {
 
     // MARK: - 读写
 
+    @discardableResult
+    static func update(at url: URL, _ edit: (inout SessionStore) throws -> Void) throws -> SessionStore {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // 原子保存会替换 TSV 的 inode，锁必须放在独立的文件上。
+        let fd = open(url.appendingPathExtension("lock").path, O_CREAT | O_RDWR | O_EXLOCK | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        let (original, warnings) = try load(from: url).get()
+        if let warning = warnings.first {
+            throw NSError(domain: NSCocoaErrorDomain, code: NSFileReadCorruptFileError, userInfo: [
+                NSLocalizedDescriptionKey: "会话库第 \(warning.lineNo) 行\(warning.message)，未覆盖原文件"
+            ])
+        }
+        var updated = original
+        try edit(&updated)
+        if updated != original { try updated.save(to: url) }
+        return updated
+    }
+
     public func save(to url: URL) throws {
         var out = "# MacXterm sessions (research use, unofficial format)\n"
         out += "settings\tbash\tdark\t0\n"
@@ -234,12 +254,11 @@ public struct SessionStore: Equatable, Hashable {
     }
 
     public static func load(from url: URL) -> Result<(SessionStore, [ParseWarning]), Error> {
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            return .success((SessionStore(), []))
-        }
         let raw: String
         do {
             raw = try String(contentsOf: url, encoding: .utf8)
+        } catch CocoaError.fileReadNoSuchFile {
+            return .success((SessionStore(), []))
         } catch {
             return .failure(error)
         }
@@ -249,10 +268,10 @@ public struct SessionStore: Equatable, Hashable {
         for (idx, rawLine) in lines.enumerated() {
             let lineNo = idx + 1
             let line = rawLine.trimmingCharacters(in: .newlines)
-            if line.isEmpty || line.hasPrefix("#") { continue }
-            if line.hasPrefix("settings\t") { continue }
+            if line.isEmpty { continue }
             let cols = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
             guard cols.count >= 6 else {
+                if line.hasPrefix("#") || line.hasPrefix("settings\t") { continue }
                 warnings.append(ParseWarning(lineNo: lineNo, message: "字段不足 (\(cols.count))"))
                 continue
             }

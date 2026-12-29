@@ -45,14 +45,13 @@ func main() {
             print("解码失败: \(e)")
         }
     case "import":
-        guard args.count > 2 else {
-            print("用法: MacXterm import <MobaXterm.ini>")
+        guard args.count == 3 || (args.count == 4 && args[3] == "--replace") else {
+            print("用法: MacXterm import <MobaXterm.ini> [--replace]（默认仅新增，--replace 替换整个会话库）")
             return
         }
         var service = SessionService()
         do {
-            let n = try service.importINI(path: URL(fileURLWithPath: args[2]))
-            try service.store.save(to: storeURL())
+            let n = try service.importINI(path: URL(fileURLWithPath: args[2]), savingTo: storeURL(), replace: args.count == 4)
             print("已导入 \(n) 个会话到 \(storeURL().path)")
         } catch {
             print("导入失败: \(error)")
@@ -109,20 +108,11 @@ func main() {
             print("用法: MacXterm touch <会话路径或名称>")
             return
         }
-        var service = SessionService()
-        guard case .success(let (loaded, _)) = SessionStore.load(from: storeURL()) else {
-            print("读取失败")
-            return
-        }
-        service.store = loaded
-        if service.touch(args[2]) {
-            do {
-                try service.store.save(to: storeURL())
-                print("已更新最近使用: \(args[2])")
-            } catch { print("保存失败: \(error)") }
-        } else {
-            print("未找到会话: \(args[2])")
-        }
+        do {
+            var touched = false
+            try SessionStore.update(at: storeURL()) { touched = $0.touch(args[2]) }
+            print(touched ? "已更新最近使用: \(args[2])" : "未找到会话: \(args[2])")
+        } catch { print("保存失败: \(error.localizedDescription)") }
     case "rdp":
         guard args.count == 3 else {
             print("用法: MacXterm rdp <完整会话路径>")
@@ -140,7 +130,7 @@ func main() {
         if !result.stderr.isEmpty { FileHandle.standardError.write(Data(result.stderr.utf8)) }
         exit(result.status)
     default:
-        print("用法: MacXterm <about|decode VALUE|import INI|export OUT [--template INI]|list|recent [N]|touch IDENT|rdp PATH|credential set-password|set-passphrase|delete|status IDENT|ssh-config PATH --check>")
+        print("用法: MacXterm <about|decode VALUE|import INI [--replace]|export OUT [--template INI]|list|recent [N]|touch IDENT|rdp PATH|credential set-password|set-passphrase|delete|status IDENT|ssh-config PATH --check>")
     }
 }
 
@@ -186,10 +176,13 @@ private func handleCredential(_ args: [String]) {
                 print("未找到会话: \(ident)")
                 return
             }
-            if service.store.remove(key: key) {
+            var removed = false
+            try SessionStore.update(at: storeURL()) { removed = $0.remove(key: key) }
+            if removed {
                 try credentials.removeAll(forSession: key)
-                try service.store.save(to: storeURL())
                 print("已删除会话及其凭据: \(ident)")
+            } else {
+                print("未找到会话: \(ident)")
             }
         case "status":
             guard let key = service.store.find(ident: ident) else {

@@ -1153,7 +1153,7 @@ struct MXVNCScrollAccumulator {
 
 private final class MXVNCFrameView: NSView {
     var image: CGImage?
-    var onPointer: ((Int, Int, UInt8) -> Void)?
+    var onPointer: ((Int, Int, UInt8, Bool) -> Void)?
     var onWheel: ((Int, Int) -> Void)?
     var onKey: ((UInt32, Bool) -> Void)?
     var onModifiers: ((UInt32, Bool) -> Void)?
@@ -1190,7 +1190,8 @@ private final class MXVNCFrameView: NSView {
 
     private func sendPointer(_ event: NSEvent, buttons: UInt8) {
         guard let (x, y) = framePoint(for: event) else { return }
-        onPointer?(x, y, buttons)
+        let moving = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged].contains(event.type)
+        onPointer?(x, y, buttons, moving)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -1211,7 +1212,7 @@ private final class MXVNCFrameView: NSView {
         if event.phase == .began || event.phase == .cancelled { scrollAccumulator.reset() }
         guard let (x, y) = framePoint(for: event) else { return }
         // 滚轮事件同样更新远端指针位置，随后 sendWheel 在该坐标发送按下/释放对。
-        onPointer?(x, y, 0)
+        onPointer?(x, y, 0, false)
         let steps = scrollAccumulator.consume(scrollingDeltaX: event.scrollingDeltaX,
                                               scrollingDeltaY: event.scrollingDeltaY,
                                               hasPreciseDeltas: event.hasPreciseScrollingDeltas)
@@ -1279,11 +1280,52 @@ private final class MXVNCClientBox: @unchecked Sendable {
     init(_ client: VNCClient) { self.client = client }
 }
 
-private final class MXVNCStopFlag: @unchecked Sendable {
+final class MXVNCInputQueue: @unchecked Sendable {
+    enum Event: Sendable, Equatable {
+        case pointer(Int, Int, UInt8, moving: Bool)
+        case key(UInt32, Bool)
+        case wheel(Int, Int)
+    }
+
+    private let worker = DispatchQueue(label: "MacXterm.VNC.input", qos: .userInitiated)
+    private let send: @Sendable (Event) -> Void
     private let lock = NSLock()
-    private var value = false
-    var isStopped: Bool { lock.withLock { value } }
-    func stop() { lock.withLock { value = true } }
+    private var pending: [Event] = []
+    private var stopped = false
+
+    init(send: @escaping @Sendable (Event) -> Void) { self.send = send }
+
+    var isStopped: Bool { lock.withLock { stopped } }
+
+    func stop() {
+        lock.withLock {
+            stopped = true
+            pending.removeAll()
+        }
+    }
+
+    func enqueue(_ event: Event) {
+        lock.withLock {
+            guard !stopped else { return }
+            if case .pointer(_, _, let buttons, true) = event,
+               case .pointer(_, _, buttons, true)? = pending.last {
+                pending[pending.count - 1] = event
+                return
+            }
+            pending.append(event)
+            guard pending.count == 1 else { return }
+            worker.async { [self] in
+                let batch = lock.withLock {
+                    defer { pending = [] }
+                    return pending
+                }
+                for item in batch {
+                    guard !isStopped else { return }
+                    send(item)
+                }
+            }
+        }
+    }
 }
 
 @MainActor
@@ -1294,7 +1336,21 @@ public final class MXVNCViewController: NSViewController {
     private let frameView = MXVNCFrameView()
     private let statusLabel = mxLabel("正在连接…", size: 11, color: MXTheme.palette.secondary)
     private let workQueue = DispatchQueue(label: "MacXterm.VNC.frame", qos: .userInitiated)
-    private let stopFlag = MXVNCStopFlag()
+    private lazy var input: MXVNCInputQueue = MXVNCInputQueue { [weak self, clientBox] event in
+        do {
+            switch event {
+            case let .pointer(x, y, buttons, _): try clientBox.client.sendPointer(x: x, y: y, buttons: buttons)
+            case let .key(keysym, down): try clientBox.client.sendKey(keysym, down: down)
+            case let .wheel(dx, dy): try clientBox.client.sendWheel(dx: dx, dy: dy)
+            }
+        } catch {
+            let message = "VNC 输入发送失败：\(error.localizedDescription)"
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.input.isStopped else { return }
+                self.setStatus(message)
+            }
+        }
+    }
     private var started = false
 
     public init(client: VNCClient) {
@@ -1342,22 +1398,12 @@ public final class MXVNCViewController: NSViewController {
             statusLabel.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6)
         ])
         view = container
-        frameView.onPointer = { [weak self] x, y, buttons in
-            do { try self?.client.sendPointer(x: x, y: y, buttons: buttons) }
-            catch { self?.setStatus("指针发送失败：\(error.localizedDescription)") }
+        frameView.onPointer = { [input] x, y, buttons, moving in
+            input.enqueue(.pointer(x, y, buttons, moving: moving))
         }
-        frameView.onKey = { [weak self] keysym, down in
-            do { try self?.client.sendKey(keysym, down: down) }
-            catch { self?.setStatus("按键发送失败：\(error.localizedDescription)") }
-        }
-        frameView.onModifiers = { [weak self] keysym, down in
-            do { try self?.client.sendKey(keysym, down: down) }
-            catch { self?.setStatus("修饰键发送失败：\(error.localizedDescription)") }
-        }
-        frameView.onWheel = { [weak self] dx, dy in
-            do { try self?.client.sendWheel(dx: dx, dy: dy) }
-            catch { self?.setStatus("滚轮发送失败：\(error.localizedDescription)") }
-        }
+        frameView.onKey = { [input] in input.enqueue(.key($0, $1)) }
+        frameView.onModifiers = frameView.onKey
+        frameView.onWheel = { [input] in input.enqueue(.wheel($0, $1)) }
     }
 
     override public func viewDidLoad() {
@@ -1376,7 +1422,7 @@ public final class MXVNCViewController: NSViewController {
         started = true
         // VNCClient 要求 connect/nextFrame 串行在同一 worker；输入与 close 可在其它队列。
         let clientBox = self.clientBox
-        let stopFlag = self.stopFlag
+        let input = self.input
         workQueue.async { [weak self] in
             guard let self else { return }
             do {
@@ -1386,18 +1432,19 @@ public final class MXVNCViewController: NSViewController {
                 }
                 while true {
                     let frame = try clientBox.client.nextFrame()
-                    if stopFlag.isStopped { return }
+                    if input.isStopped { return }
                     guard let image = frame.image else { continue }
                     DispatchQueue.main.async { self.frameView.image = image; self.frameView.needsDisplay = true }
                 }
             } catch {
+                input.stop()
                 DispatchQueue.main.async { self.setStatus("VNC 结束：\(error.localizedDescription)") }
             }
         }
     }
 
     public func stop() {
-        stopFlag.stop()
+        input.stop()
         // 外部注入的 VNCClient 生命周期归调用方；停止显示时不擅自关闭其连接。
         if ownsClient { client.close() }
     }

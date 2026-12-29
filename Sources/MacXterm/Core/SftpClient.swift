@@ -216,6 +216,16 @@ public final class LocalSftpClient: SftpClientProtocol {
     }
 }
 
+protocol SftpProcessTransport: Sendable {
+    func send(_ frame: Data) throws
+    func waitVersion() async throws
+    func request(id: UInt32, frame: Data) async throws -> SFTPResponse
+    func abandon(id: UInt32)
+    func close()
+}
+
+extension SystemSSHSftpTransport: SftpProcessTransport {}
+
 /// 远程 SFTP 客户端：在 P1 的 SSH 连接上打开 `sftp` 子系统，实现 SFTP v3 协议。
 ///
 /// 两种用法：
@@ -250,7 +260,7 @@ public final class RemoteSftpClient: SftpClientProtocol {
     private var handler: SFTPClientHandler?
     private var eventLoop: EventLoop?
     private var sandbox: SFTPChannel?
-    private var processTransport: SystemSSHSftpTransport?
+    private var processTransport: SftpProcessTransport?
     private var connectedFlag = false
     private let connectionLock = NSLock()
     private var nextRequestID: UInt32 = 1
@@ -272,6 +282,13 @@ public final class RemoteSftpClient: SftpClientProtocol {
         self.idleTimeout = config.idleTimeout
         self.retryCount = config.retryCount
         self.partialPolicy = config.partialPolicy
+    }
+
+    convenience init(config: SftpConfig, connectedTransport: SftpProcessTransport) {
+        self.init(config: config)
+        processTransport = connectedTransport
+        sandbox = SFTPChannel(eventLoop: nil, channel: nil, handler: nil, process: connectedTransport)
+        connectedFlag = true
     }
 
     /// 复用已经建立并认证完成的 SSH 连接。
@@ -553,13 +570,25 @@ public final class RemoteSftpClient: SftpClientProtocol {
     public func download(remote: String, local: URL, progress: ((Int64, Int64) -> Void)?) async throws {
         beginOperation()
         let sandbox = try requireSandbox()
-        let total = (try? await statSize(remote, sandbox: sandbox)) ?? 0
+        let attributes = try? await lstat(remote, sandbox: sandbox)
+        let expectedSize: Int64?
+        if let attributes, attributes.flags.contains(.size),
+           attributes.permissions & 0xF000 == 0 || attributes.isRegularFile {
+            guard let size = Int64(exactly: attributes.size) else {
+                throw SftpError.ioError("远端文件过大")
+            }
+            expectedSize = size
+        } else {
+            expectedSize = nil
+        }
+        let total = expectedSize ?? 0
         let fm = FileManager.default
         let partURL = URL(fileURLWithPath: local.path + ".macxterm-part")
         let handle = try await openHandle(open: remote, flags: [.read], sandbox: sandbox)
         // 只有确认是我们可拥有的普通临时文件（新建，或已存在的普通文件）才允许续写与清理；
         // 同名目录、符号链接或其他类型一律拒绝，绝不跟随或删除。
         var ownsPart = false
+        var needsRemoteClose = true
         do {
             var received: Int64 = 0
             let existingAttrs = try? fm.attributesOfItem(atPath: partURL.path)
@@ -603,7 +632,8 @@ public final class RemoteSftpClient: SftpClientProtocol {
             guard let file = FileHandle(forWritingAtPath: partURL.path) else {
                 throw SftpError.ioError("无法写入本地临时文件: \(partURL.path)")
             }
-            defer { try? file.close() }
+            var needsLocalClose = true
+            defer { if needsLocalClose { try? file.close() } }
             try file.truncate(atOffset: UInt64(received))
             try file.seek(toOffset: UInt64(received))
             progress?(received, max(total, received))
@@ -632,8 +662,14 @@ public final class RemoteSftpClient: SftpClientProtocol {
                 }
                 if done { break }
             }
+            if let expectedSize, received != expectedSize {
+                throw SftpError.protocolError("下载长度不符：预计 \(expectedSize) 字节，收到 \(received) 字节")
+            }
+            needsRemoteClose = false
             try await closeHandle(handle, sandbox: sandbox)
-            try? file.close()
+            needsLocalClose = false
+            try file.close()
+            try checkCancelled()
             if fm.fileExists(atPath: local.path) {
                 _ = try fm.replaceItemAt(local, withItemAt: partURL)
             } else {
@@ -641,7 +677,7 @@ public final class RemoteSftpClient: SftpClientProtocol {
             }
             progress?(received, max(total, received))
         } catch {
-            closeHandleBestEffort(handle, sandbox: sandbox)
+            if needsRemoteClose { closeHandleBestEffort(handle, sandbox: sandbox) }
             if ownsPart && partialPolicy == .cleanup { try? fm.removeItem(at: partURL) }
             throw error
         }
@@ -714,6 +750,7 @@ public final class RemoteSftpClient: SftpClientProtocol {
             handle = try await openHandle(open: partPath, flags: [.write, .creat, .trunc], sandbox: sandbox)
         }
         ownsRemotePart = true
+        var needsRemoteClose = true
         do {
             progress?(sent, total)
             while sent < total {
@@ -733,10 +770,12 @@ public final class RemoteSftpClient: SftpClientProtocol {
                     throw SftpError.protocolError("WRITE 响应类型无效")
                 }
             }
+            needsRemoteClose = false
             try await closeHandle(handle, sandbox: sandbox)
+            try checkCancelled()
             try await commitPartial(partPath: partPath, remote: remote, sandbox: sandbox)
         } catch {
-            closeHandleBestEffort(handle, sandbox: sandbox)
+            if needsRemoteClose { closeHandleBestEffort(handle, sandbox: sandbox) }
             if ownsRemotePart && partialPolicy == .cleanup {
                 _ = try? await send({ SFTPWire.encodeRemove(id: $0, path: partPath) },
                                     sandbox: sandbox, ignoreCancellation: true, timeout: cleanupTimeout)
@@ -831,7 +870,7 @@ public final class RemoteSftpClient: SftpClientProtocol {
         let eventLoop: EventLoop?
         let channel: Channel?
         let handler: SFTPClientHandler?
-        let process: SystemSSHSftpTransport?
+        let process: SftpProcessTransport?
     }
 
     private func requireSandbox() throws -> SFTPChannel {
@@ -1065,7 +1104,7 @@ public final class RemoteSftpClient: SftpClientProtocol {
     }
 
     /// 把进程传输的异步请求包装成与 NIO future 相同的超时/取消语义。
-    private func waitForProcess(_ transport: SystemSSHSftpTransport, id: UInt32, frame: Data,
+    private func waitForProcess(_ transport: SftpProcessTransport, id: UInt32, frame: Data,
                                 timeout: TimeInterval, ignoreCancellation: Bool) async throws -> SFTPResponse {
         if !ignoreCancellation { try checkCancelled() }
         let box = PendingWait<SFTPResponse>(timeout: timeout,
@@ -1112,7 +1151,7 @@ public final class RemoteSftpClient: SftpClientProtocol {
         }
     }
 
-    private func waitVersionForProcess(_ transport: SystemSSHSftpTransport, timeout: TimeInterval) async throws {
+    private func waitVersionForProcess(_ transport: SftpProcessTransport, timeout: TimeInterval) async throws {
         let box = PendingWait<Void>(timeout: timeout, timeoutMessage: "等待 SFTP 版本协商超时")
         let waitID = registerWait(box)
         box.setOnFinish { [weak self] in self?.clearWait(waitID) }
@@ -1162,9 +1201,10 @@ public final class RemoteSftpClient: SftpClientProtocol {
 
     private func closeHandle(_ handle: Data, sandbox: SFTPChannel) async throws {
         // 清理用的 CLOSE 不应被取消标志拦住，也不应让已超时的错误再等满一个空闲超时。
-        _ = try await send({ SFTPWire.encodeClose(id: $0, handle: handle) },
-                           sandbox: sandbox, ignoreCancellation: true,
-                           timeout: min(idleTimeout, 10))
+        let response = try await send({ SFTPWire.encodeClose(id: $0, handle: handle) },
+                                      sandbox: sandbox, ignoreCancellation: true,
+                                      timeout: min(idleTimeout, 10))
+        try expectOK(response, operation: "CLOSE")
     }
 
     private func closeHandleBestEffort(_ handle: Data, sandbox: SFTPChannel) {
@@ -1175,11 +1215,6 @@ public final class RemoteSftpClient: SftpClientProtocol {
         }
         guard let handler = sandbox.handler, let eventLoop = sandbox.eventLoop, let channel = sandbox.channel else { return }
         handler.send(SFTPWire.encodeClose(id: id, handle: handle), eventLoop: eventLoop, channel: channel)
-    }
-
-    private func statSize(_ path: String, sandbox: SFTPChannel) async throws -> Int64 {
-        let attrs = try await lstat(path, sandbox: sandbox)
-        return Int64(truncatingIfNeeded: attrs.size)
     }
 
     private func lstat(_ path: String, sandbox: SFTPChannel) async throws -> SFTPFileAttributes {

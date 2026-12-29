@@ -54,7 +54,7 @@ public final class SSHSession {
                 }
             }
         }
-        try handler.attach(to: channel)
+        try handler.attach(to: channel, timeout: connection.config.timeout)
         isStarted = true
         isRunning = true
     }
@@ -94,8 +94,10 @@ final class SSHSessionChannelHandler: ChannelDuplexHandler {
     var onOutput: ((Data) -> Void)?
     var onExit: ((Int32?) -> Void)?
 
-    private var context: ChannelHandlerContext?
+    private weak var context: ChannelHandlerContext?
     private var acceptance: EventLoopPromise<Void>?
+    private var deadline: Scheduled<Void>?
+    private var awaitingShell = false
     private let cols: UInt16
     private let rows: UInt16
     private let terminalType: String
@@ -108,23 +110,32 @@ final class SSHSessionChannelHandler: ChannelDuplexHandler {
     }
 
     /// 把 handler 挂到 child channel 并发出 pty + shell 请求（阻塞到请求被接受/拒绝）。
-    func attach(to channel: Channel) throws {
-        let promise = channel.eventLoop.makePromise(of: Void.self)
-        self.acceptance = promise
-        let handler = self
+    func attach(to channel: Channel, timeout: TimeInterval) throws {
         do {
-            try channel.eventLoop.flatSubmit {
-                channel.pipeline.addHandler(handler)
+            try channel.eventLoop.flatSubmit { [self] in
+                let promise = channel.eventLoop.makePromise(of: Void.self)
+                self.acceptance = promise
+                let delay = TimeAmount.milliseconds(Int64(max(1, min(timeout * 1000, 120_000))))
+                self.deadline = channel.eventLoop.scheduleTask(in: delay) { [weak self] in
+                    self?.deadline = nil
+                    self?.finishStartup(.failure(SSHError.timeout))
+                }
+                channel.pipeline.addHandler(self).whenFailure { self.finishStartup(.failure($0)) }
+                return promise.futureResult
             }.wait()
         } catch {
-            self.acceptance = nil
+            channel.close(promise: nil)
+            if let error = error as? SSHError { throw error }
             throw SSHError.channelFailed("\(error)")
         }
-        do {
-            try promise.futureResult.wait()
-        } catch {
-            throw SSHError.channelFailed("\(error)")
-        }
+    }
+
+    private func finishStartup(_ result: Result<Void, Error>) {
+        guard let promise = acceptance else { return }
+        acceptance = nil
+        deadline?.cancel()
+        deadline = nil
+        promise.completeWith(result)
     }
 
     func handlerAdded(context: ChannelHandlerContext) {
@@ -139,19 +150,27 @@ final class SSHSessionChannelHandler: ChannelDuplexHandler {
             terminalPixelHeight: 0,
             terminalModes: SSHTerminalModes([:])
         )
-        context.triggerUserOutboundEvent(ptyRequest).whenComplete { result in
-            switch result {
-            case .failure(let error):
-                self.acceptance?.fail(error)
-                self.acceptance = nil
-                return
-            case .success:
-                break
-            }
-            context.triggerUserOutboundEvent(SSHChannelRequestEvent.ShellRequest(wantReply: true)).whenComplete { shellResult in
-                self.acceptance?.completeWith(shellResult)
-                self.acceptance = nil
-            }
+        context.triggerUserOutboundEvent(ptyRequest).whenFailure { self.finishStartup(.failure($0)) }
+    }
+
+    func handlerRemoved(context: ChannelHandlerContext) {
+        finishStartup(.failure(SSHError.notConnected))
+    }
+
+    private func acceptRequest(context: ChannelHandlerContext) {
+        if awaitingShell {
+            finishStartup(.success(()))
+            return
+        }
+        // SSH 的回复不含请求编号，必须等 PTY 确认后才能请求 shell。
+        awaitingShell = true
+        let shell = SSHChannelRequestEvent.ShellRequest(wantReply: true)
+        context.triggerUserOutboundEvent(shell).whenFailure { self.finishStartup(.failure($0)) }
+    }
+
+    private func failIfStarting() {
+        if acceptance != nil {
+            finishStartup(.failure(SSHError.channelFailed("远端在启动完成前关闭了会话")))
         }
     }
 
@@ -163,10 +182,24 @@ final class SSHSessionChannelHandler: ChannelDuplexHandler {
     }
 
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        if acceptance != nil {
+            if event is ChannelSuccessEvent {
+                acceptRequest(context: context)
+                return
+            }
+            if event is ChannelFailureEvent {
+                let request = awaitingShell ? "shell" : "PTY"
+                finishStartup(.failure(SSHError.channelFailed("远端拒绝了 \(request) 请求")))
+                return
+            }
+            if event as? ChannelEvent == .inputClosed { failIfStarting() }
+        }
         if let exit = event as? SSHChannelRequestEvent.ExitStatus {
+            failIfStarting()
             exitStatus = Int32(truncatingIfNeeded: exit.exitStatus)
             onExit?(exitStatus)
         } else if event is SSHChannelRequestEvent.ExitSignal {
+            failIfStarting()
             // 远端被信号终止：没有退出码，仍通知退出，等通道关闭后由 channelInactive 兜底。
             onExit?(exitStatus)
         }
@@ -174,13 +207,13 @@ final class SSHSessionChannelHandler: ChannelDuplexHandler {
     }
 
     func channelInactive(context: ChannelHandlerContext) {
+        failIfStarting()
         onExit?(exitStatus)
         context.fireChannelInactive()
     }
 
     func errorCaught(context: ChannelHandlerContext, error: Error) {
-        acceptance?.fail(error)
-        acceptance = nil
+        finishStartup(.failure(error))
         context.close(promise: nil)
     }
 

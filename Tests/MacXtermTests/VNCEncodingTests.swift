@@ -347,7 +347,11 @@ private final class VNCLoopbackServer: @unchecked Sendable {
         return requestsStorage
     }
 
-    func wait() { group.wait() }
+    func wait() {
+        if group.wait(timeout: .now() + 10) == .timedOut {
+            XCTFail("VNC 回环服务器退出超时：port=\(port)，requests=\(requests.count)，failure=\(failure ?? "无")")
+        }
+    }
 
     func makeClient() throws -> VNCClient {
         guard let record = BookmarkTemplate.record(for: .vnc, host: "127.0.0.1", port: port, user: nil) else {
@@ -631,16 +635,17 @@ private final class VNCTLSLoopbackServer: @unchecked Sendable {
                              dir, String(chunkSize), String(chunkDelayMs)]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
-        let logPath = "/tmp/mx-abd-probe/desktop-r13-tls-fixture.log"
+        let logPath = dir + "/server.log"
         FileManager.default.createFile(atPath: logPath, contents: nil)
         process.standardError = FileHandle(forWritingAtPath: logPath)
-        try process.run()
-        let proc = process
         let waitGroup = group
         waitGroup.enter()
-        DispatchQueue.global().async {
-            defer { waitGroup.leave() }
-            proc.waitUntilExit()
+        process.terminationHandler = { _ in waitGroup.leave() }
+        do {
+            try process.run()
+        } catch {
+            waitGroup.leave()
+            throw error
         }
         let ready = URL(fileURLWithPath: dir).appendingPathComponent("ready")
         let deadline = ContinuousClock.now + .seconds(10)
@@ -666,7 +671,10 @@ private final class VNCTLSLoopbackServer: @unchecked Sendable {
 
     deinit {
         if process.isRunning { process.terminate() }
-        group.wait()
+        if group.wait(timeout: .now() + 5) == .timedOut {
+            let log = (try? String(contentsOfFile: dir + "/server.log", encoding: .utf8)) ?? ""
+            XCTFail("VNC TLS 服务器退出超时：pid=\(process.processIdentifier)，port=\(port)，running=\(process.isRunning)，日志：\(log.suffix(1024))")
+        }
         try? FileManager.default.removeItem(atPath: dir)
     }
 
@@ -692,6 +700,44 @@ private final class VNCTLSLoopbackServer: @unchecked Sendable {
 }
 
 final class VNCEncodingTests: XCTestCase {
+    func testInputQueuePreservesClicksKeysAndWheelWhileCoalescingMotion() {
+        final class Trace: @unchecked Sendable {
+            let lock = NSLock()
+            var events: [MXVNCInputQueue.Event] = []
+            var onMain = false
+        }
+        let trace = Trace()
+        let started = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        let input = MXVNCInputQueue { event in
+            trace.lock.withLock {
+                trace.events.append(event)
+                trace.onMain = trace.onMain || Thread.isMainThread
+            }
+            if event == .key(42, true) {
+                started.signal()
+                _ = resume.wait(timeout: .now() + 5)
+            }
+            if event == .key(42, false) { done.signal() }
+        }
+        input.enqueue(.key(42, true))
+        XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
+        input.enqueue(.pointer(1, 1, 1, moving: false))
+        input.enqueue(.pointer(2, 2, 1, moving: true))
+        input.enqueue(.pointer(3, 3, 1, moving: true))
+        input.enqueue(.pointer(4, 4, 0, moving: false))
+        input.enqueue(.wheel(0, 1))
+        input.enqueue(.key(42, false))
+        resume.signal()
+        XCTAssertEqual(done.wait(timeout: .now() + 2), .success)
+        let (events, onMain) = trace.lock.withLock { (trace.events, trace.onMain) }
+        XCTAssertFalse(onMain)
+        XCTAssertEqual(events, [.key(42, true), .pointer(1, 1, 1, moving: false),
+                                .pointer(3, 3, 1, moving: true), .pointer(4, 4, 0, moving: false),
+                                .wheel(0, 1), .key(42, false)])
+    }
+
     // MARK: - 协商、像素格式与滚轮纯映射
 
     func testSetEncodingsPreferenceOrderAndPixelFormatRules() {

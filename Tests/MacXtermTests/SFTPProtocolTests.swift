@@ -1,7 +1,103 @@
+import AppKit
 import XCTest
 @testable import MacXterm
 
+private actor TransferPeer: SftpProcessTransport {
+    let size: UInt64?
+    let bytes: Data
+    let emptyEnd: Bool
+    let closeStatus: SFTPStatus
+    private(set) var packets: [SFTPPacketType] = []
+
+    init(size: UInt64? = nil, bytes: Data = Data(), emptyEnd: Bool = false, closeStatus: SFTPStatus = .ok) {
+        self.size = size
+        self.bytes = bytes
+        self.emptyEnd = emptyEnd
+        self.closeStatus = closeStatus
+    }
+
+    nonisolated func send(_ frame: Data) {}
+    nonisolated func abandon(id: UInt32) {}
+    nonisolated func close() {}
+    func waitVersion() async throws {}
+
+    func request(id: UInt32, frame: Data) async throws -> SFTPResponse {
+        guard let (packet, _) = SFTPWire.decodeFrame(from: frame) else { throw SftpError.ioError("无法解析请求") }
+        packets.append(packet.type)
+        switch packet.type {
+        case .lstat:
+            if closeStatus != .ok { return .status(id: id, code: .noSuchFile, message: "") }
+            return .attrs(id: id, attributes: SFTPFileAttributes(flags: size == nil ? [] : [.size], size: size ?? 0))
+        case .open, .opendir: return .handle(id: id, handle: Data([1]))
+        case .read:
+            if packets.filter({ $0 == .read }).count == 1 && !bytes.isEmpty { return .data(id: id, data: bytes) }
+            if emptyEnd { return .data(id: id, data: Data()) }
+            return .status(id: id, code: .eof, message: "")
+        case .readdir: return .status(id: id, code: .eof, message: "")
+        case .close: return .status(id: id, code: closeStatus, message: "")
+        default: return .status(id: id, code: .ok, message: "")
+        }
+    }
+}
+
 final class SFTPProtocolTests: XCTestCase {
+    @MainActor func testPanelKeepsConnectedTargetUntilDisconnect() async {
+        let panel = MXSFTPPanelView(frame: .zero)
+        panel.makeRemoteClient = { RemoteSftpClient(config: $0, connectedTransport: TransferPeer()) }
+        panel.prefill(host: "alpha", port: 2222, user: "one", sessionKey: "A")
+        await panel.connectRemote(host: "alpha", port: 2222, user: "one", credentialProvider: { _ in "test" })
+        XCTAssertTrue(panel.isRemoteConnected)
+        panel.prefill(host: "beta", port: 3333, user: "two", sessionKey: "B")
+        XCTAssertEqual(panel.sessionKey, "A")
+        let fields = panel.subviews.compactMap { $0 as? NSTextField }.map(\.stringValue)
+        XCTAssertTrue(["alpha", "2222", "one"].allSatisfy { fields.contains($0) })
+        panel.disconnectRemote()
+        panel.prefill(host: "beta", port: 3333, user: "two", sessionKey: "B")
+        XCTAssertEqual(panel.sessionKey, "B")
+    }
+
+    func testUploadCloseFailureNeverRenames() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data([1]).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let peer = TransferPeer(closeStatus: .failure)
+        let client = RemoteSftpClient(config: SftpConfig(host: "alpha", user: "one"), connectedTransport: peer)
+        do {
+            try await client.upload(local: url, remote: "file", progress: nil)
+            XCTFail("CLOSE 失败后提交了上传")
+        } catch SftpError.protocolError(let message) {
+            XCTAssertTrue(message.contains("CLOSE"))
+        }
+        let packets = await peer.packets
+        XCTAssertTrue(packets.contains(.write))
+        XCTAssertFalse(packets.contains(.rename))
+        XCTAssertFalse(packets.contains(.extended))
+    }
+
+    func testDownloadChecksKnownLengthBeforeReplacingFile() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let original = Data([1, 2, 3])
+        let payload = Data([4])
+        for peer in [TransferPeer(size: 2, bytes: payload), TransferPeer(size: 2, bytes: payload, emptyEnd: true),
+                     TransferPeer(size: 0, bytes: payload)] {
+            try original.write(to: url)
+            let client = RemoteSftpClient(config: SftpConfig(host: "alpha", user: "one"), connectedTransport: peer)
+            do {
+                try await client.download(remote: "file", local: url, progress: nil)
+                XCTFail("长度不符时替换了目标文件")
+            } catch SftpError.protocolError(let message) {
+                XCTAssertTrue(message.contains("长度不符"))
+            }
+            XCTAssertEqual(try Data(contentsOf: url), original)
+        }
+        for peer in [TransferPeer(bytes: payload), TransferPeer(size: 0), TransferPeer(size: 1, bytes: payload)] {
+            let client = RemoteSftpClient(config: SftpConfig(host: "alpha", user: "one"), connectedTransport: peer)
+            try await client.download(remote: "file", local: url, progress: nil)
+            XCTAssertEqual(try Data(contentsOf: url), peer.bytes)
+        }
+    }
+
     // MARK: - 长度前缀与基础类型
 
     func testEncodeFrameLengthPrefix() {

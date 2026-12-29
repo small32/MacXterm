@@ -4,15 +4,13 @@ import Darwin
 @testable import MacXterm
 
 final class TabManagerTests: XCTestCase {
-    private func assertReaped(_ pid: pid_t) {
-        var status: Int32 = 0
-        let result = waitpid(pid, &status, WNOHANG)
-        let error = errno
-        XCTAssertEqual(result, -1)
-        XCTAssertEqual(error, ECHILD)
+    @MainActor
+    private func assertReaped(_ pid: pid_t) async {
+        await assertPTYEvent({ kill(pid, 0) == -1 && errno == ESRCH })
     }
 
-    func testNestedSplitsSelectionBindingAndCleanup() throws {
+    @MainActor
+    func testNestedSplitsSelectionBindingAndCleanup() async throws {
         let manager = TabManager()
         let path = SessionPath(["local", "first"])
         let first = try XCTUnwrap(manager.createTab(sessionPath: path, command: "/bin/cat"))
@@ -30,12 +28,12 @@ final class TabManagerTests: XCTestCase {
         XCTAssertEqual(manager.activeTab?.layout, .split(.horizontal, .pane(a), .split(.vertical, .pane(b), .pane(c))))
         manager.selectPane(b)
         manager.closePane(c)
-        assertReaped(pids[2])
+        await assertReaped(pids[2])
         XCTAssertEqual(manager.activeTab?.layout, .split(.horizontal, .pane(a), .pane(b)))
         XCTAssertEqual(manager.activeTab?.activePaneID, b)
         manager.closeTab(first.id)
-        assertReaped(pids[0])
-        assertReaped(pids[1])
+        await assertReaped(pids[0])
+        await assertReaped(pids[1])
         XCTAssertFalse(manager.write("closed", to: a))
         XCTAssertEqual(manager.activeTab?.sessionPath, other)
         XCTAssertTrue(manager.write("still alive\n", to: second.activePaneID))
@@ -64,7 +62,7 @@ final class TabManagerTests: XCTestCase {
         XCTAssertFalse(text(c).contains("PRIVATE_OK"))
         XCTAssertTrue(manager.write("exit\n", to: b))
         await assertPTYEvent({ manager.tabs.first?.layout == .pane(a) })
-        assertReaped(pid)
+        await assertReaped(pid)
         XCTAssertEqual(manager.activeTab?.activePaneID, c)
     }
 }

@@ -12,6 +12,23 @@ public struct SessionService {
 
     // MARK: - 导入
 
+    @discardableResult
+    mutating func importINI(path: URL, savingTo url: URL, replace: Bool = false) throws -> Int {
+        var incoming = SessionService()
+        let count = try incoming.importINI(path: path)
+        guard count > 0 else { return 0 }
+        var added = 0
+        store = try SessionStore.update(at: url) { current in
+            if replace { current = SessionStore() }
+            for (key, session) in incoming.store.sessions where current.sessions[key] == nil {
+                current.add(session)
+                added += 1
+            }
+        }
+        sourceTemplate = incoming.sourceTemplate
+        return added
+    }
+
     /// 从 MobaXterm.ini 导入 [Bookmarks] 会话，返回新增数量。
     @discardableResult
     public mutating func importINI(path: URL) throws -> Int {

@@ -20,6 +20,19 @@ final class TermScreenTests: XCTestCase {
         XCTAssertTrue(firstLine.contains("aXc"))
     }
 
+    func testCursorPositionPreservesOmittedParameters() {
+        let screen = TermScreen(cols: 20, rows: 5)
+        screen.feed("\u{1B}[;5H")
+        XCTAssertEqual(screen.cursorY, 0)
+        XCTAssertEqual(screen.cursorX, 4)
+        screen.feed("\u{1B}[3;f")
+        XCTAssertEqual(screen.cursorY, 2)
+        XCTAssertEqual(screen.cursorX, 0)
+        screen.feed("\u{1B}[;H")
+        XCTAssertEqual(screen.cursorY, 0)
+        XCTAssertEqual(screen.cursorX, 0)
+    }
+
     func testClearScreen() {
         let screen = TermScreen(cols: 20, rows: 5)
         screen.feed("hello")

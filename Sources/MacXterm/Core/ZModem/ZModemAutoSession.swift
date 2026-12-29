@@ -258,6 +258,7 @@ final class ZModemAutoSession: @unchecked Sendable {
     private var consumedSendAuthorization: ZModemSendAuthorization?
     private var sendAuthorizationCommitted = false
     private var sendAuthorizationResolved = false
+    private var engineCancelSent = false
     private var progressScheduled = false
     private var lastProgressDelivery: TimeInterval = 0
 
@@ -308,9 +309,16 @@ final class ZModemAutoSession: @unchecked Sendable {
         condition.lock()
         cancelled = true
         let activeEngine = finalizing ? nil : engine
+        let target = takeEngineCancelLocked(activeEngine)
         condition.broadcast()
         condition.unlock()
-        activeEngine?.cancel()
+        target?.cancel()
+    }
+
+    private func takeEngineCancelLocked(_ target: (any ZModemEngine)?) -> (any ZModemEngine)? {
+        guard !engineCancelSent, let target else { return nil }
+        engineCancelSent = true
+        return target
     }
 
     static func defaultReceiveDirectory(fileManager: FileManager = .default,
@@ -508,7 +516,10 @@ final class ZModemAutoSession: @unchecked Sendable {
         // 用户提供的消费回调必须在锁外执行，避免与 ZModemSendSourceStore 的锁形成交叉持锁。
         if let authorizationToCommit { configuration.commitSendAuthorization?(authorizationToCommit) }
         if wasCancelled {
-            newEngine.cancel()
+            condition.lock()
+            let target = takeEngineCancelLocked(newEngine)
+            condition.unlock()
+            target?.cancel()
             finalize(engine: newEngine, wasCancelled: true)
             return
         }
@@ -551,7 +562,12 @@ final class ZModemAutoSession: @unchecked Sendable {
                 }
             } catch {
                 let wasCancelled = isCancelled
-                if !wasCancelled { engine.cancel() }
+                if !wasCancelled {
+                    condition.lock()
+                    let target = takeEngineCancelLocked(engine)
+                    condition.unlock()
+                    target?.cancel()
+                }
                 markReaderDone(error: wasCancelled ? nil : error)
                 return
             }
@@ -615,10 +631,13 @@ final class ZModemAutoSession: @unchecked Sendable {
         while !readerDone {
             let timeout: TimeInterval = cancelled ? 2.0 : 5.0
             if condition.wait(until: Date(timeIntervalSinceNow: timeout)) { continue }
-            attempts += 1
-            condition.unlock()
-            engine.cancel()
-            condition.lock()
+                attempts += 1
+                condition.unlock()
+                condition.lock()
+                let target = takeEngineCancelLocked(engine)
+                condition.unlock()
+                target?.cancel()
+                condition.lock()
             if attempts >= 3, !readerDone { break }
         }
         condition.unlock()
@@ -629,11 +648,12 @@ final class ZModemAutoSession: @unchecked Sendable {
         condition.lock()
         finalizing = true
         let shouldCancel = wasCancelled || cancelled
+        let cancelTarget = shouldCancel ? takeEngineCancelLocked(self.engine ?? engine) : nil
         let failureBeforeEOF = readError
         condition.unlock()
 
         if shouldCancel {
-            engine.cancel()
+            cancelTarget?.cancel()
             _ = try? engine.finish()
             complete(.cancelled(reason: nil))
             return

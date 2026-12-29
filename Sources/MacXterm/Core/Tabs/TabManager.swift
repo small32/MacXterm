@@ -39,7 +39,9 @@ public final class TabManager {
     public private(set) var activeTabID: UUID?
     public var activeTab: TerminalTab? { tabs.first { $0.id == activeTabID } }
     public var onOutput: ((UUID, Data) -> Void)?
+    var onClose: ((TerminalTab, [UUID], Bool) -> Void)?
     private var sessions: [UUID: PtySession] = [:]
+    private var remote: [UUID: (write: (Data) -> Bool, resize: (UInt16, UInt16) -> Void)] = [:]
 
     public init() {}
 
@@ -63,6 +65,17 @@ public final class TabManager {
     @discardableResult
     public func createTab(sessionPath: SessionPath? = nil, command: String? = nil) -> TerminalTab? {
         guard let pane = startPane(command: command) else { return nil }
+        return appendTab(pane, sessionPath: sessionPath)
+    }
+
+    func createRemoteTab(pane: UUID, sessionPath: SessionPath, write: @escaping (Data) -> Bool,
+                         resize: @escaping (UInt16, UInt16) -> Void) -> TerminalTab {
+        precondition(tabIndex(containing: pane) == nil)
+        remote[pane] = (write, resize)
+        return appendTab(pane, sessionPath: sessionPath)
+    }
+
+    private func appendTab(_ pane: UUID, sessionPath: SessionPath?) -> TerminalTab {
         let tab = TerminalTab(sessionPath: sessionPath, layout: .pane(pane), activePaneID: pane)
         tabs.append(tab)
         activeTabID = tab.id
@@ -104,16 +117,24 @@ public final class TabManager {
             closeTab(tabs[index].id)
             return
         }
+        let tab = tabs[index]
         tabs[index].layout = layout
         if tabs[index].activePaneID == id { tabs[index].activePaneID = layout.paneIDs[0] }
         sessions.removeValue(forKey: id)?.terminate()
+        remote.removeValue(forKey: id)
+        onClose?(tab, [id], activeTabID == tab.id)
     }
 
     public func closeTab(_ id: UUID) {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
         let tab = tabs.remove(at: index)
-        if activeTabID == id { activeTabID = index < tabs.count ? tabs[index].id : tabs.last?.id }
-        for pane in tab.layout.paneIDs { sessions.removeValue(forKey: pane)?.terminate() }
+        let wasActive = activeTabID == id
+        if wasActive { activeTabID = index < tabs.count ? tabs[index].id : tabs.last?.id }
+        for pane in tab.layout.paneIDs {
+            sessions.removeValue(forKey: pane)?.terminate()
+            remote.removeValue(forKey: pane)
+        }
+        onClose?(tab, tab.layout.paneIDs, wasActive)
     }
 
     public func processIdentifier(for paneID: UUID) -> pid_t? {
@@ -121,15 +142,13 @@ public final class TabManager {
     }
 
     public func resize(_ paneID: UUID, cols: UInt16, rows: UInt16) {
+        if let target = remote[paneID] { return target.resize(cols, rows) }
         sessions[paneID]?.resize(cols: cols, rows: rows)
     }
 
-    /// 返回是否向运行中的 PTY 提交输入，不代表命令执行成功。
     @discardableResult
     public func write(_ text: String, to paneID: UUID) -> Bool {
-        guard let session = sessions[paneID], session.isRunning else { return false }
-        session.write(text)
-        return true
+        write(data: Data(text.utf8), to: paneID)
     }
 
     @discardableResult
@@ -137,9 +156,9 @@ public final class TabManager {
         paneIDs.filter { write(text, to: $0) }
     }
 
-    /// 原样写入字节（ZModem 二进制协议、转义序列或已编码文本）；返回是否提交到运行中的 PTY。
     @discardableResult
     public func write(data: Data, to paneID: UUID) -> Bool {
+        if let target = remote[paneID] { return target.write(data) }
         guard let session = sessions[paneID], session.isRunning else { return false }
         session.write(data: data)
         return true

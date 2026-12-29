@@ -2,6 +2,7 @@ import AppKit
 
 public final class MXTerminalSplitView: NSView {
     public var onInput: ((UUID, Data) -> Void)?
+    var onFocus: ((UUID) -> Void)?
     public var onResize: ((UUID, UInt16, UInt16) -> Void)?
     private var panes: [UUID: MXTerminalView] = [:]
     private var paneLayout: PaneLayout?
@@ -9,16 +10,19 @@ public final class MXTerminalSplitView: NSView {
 
     public override var isFlipped: Bool { true }
 
-    public func render(layout: PaneLayout) {
-        self.paneLayout = layout
+    public func render(layout: PaneLayout, retaining openPanes: Set<UUID> = []) {
         lastPlacedBounds = .zero
         let active = Set(layout.paneIDs)
-        for id in panes.keys where !active.contains(id) {
-            panes.removeValue(forKey: id)?.removeFromSuperview()
+        for (id, view) in panes {
+            if active.contains(id) { view.isHidden = false }
+            else if openPanes.contains(id) { view.isHidden = true }
+            else { discard(id) }
         }
+        self.paneLayout = layout
         for id in layout.paneIDs {
             if panes[id] == nil {
                 let view = MXTerminalView(paneID: id)
+                view.onFocus = { [weak self] in self?.onFocus?(id) }
                 view.onInput = { [weak self] data in self?.onInput?(id, data) }
                 view.onResize = { [weak self] cols, rows in self?.onResize?(id, cols, rows) }
                 panes[id] = view
@@ -27,6 +31,11 @@ public final class MXTerminalSplitView: NSView {
         }
         needsLayout = true
         layoutSubtreeIfNeeded()
+    }
+
+    func discard(_ id: UUID) {
+        panes.removeValue(forKey: id)?.removeFromSuperview()
+        if panes.isEmpty { paneLayout = nil }
     }
 
     public func feed(paneID: UUID, data: Data) {

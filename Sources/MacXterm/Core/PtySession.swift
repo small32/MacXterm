@@ -72,14 +72,13 @@ public final class PtySession {
             }
             guard pid > 0 else { return false }
             let device = Master(fd)
-            childPID = pid
-            master = device
             guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else {
                 kill(pid, SIGKILL)
-                _ = reap(pid, options: 0)
-                master = nil
+                DispatchQueue.global(qos: .utility).async { _ = Self.reap(pid, options: 0) }
                 return false
             }
+            childPID = pid
+            master = device
             let reader = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
             reader.setEventHandler { [weak self] in
                 guard let self, self.master === device else { return }
@@ -91,12 +90,12 @@ public final class PtySession {
             reader.resume()
             let watcher = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: queue)
             watcher.setEventHandler { [weak self] in
-                guard let self, self.master === device, self.reap(pid, options: 0) else { return }
-                self.finish(device)
+                guard let self, self.master === device else { return }
+                self.finish(device, pid: pid, terminate: false)
             }
             processSource = watcher
             watcher.resume()
-            if reap(pid, options: WNOHANG) { finish(device) }
+            if Self.reap(pid, options: WNOHANG) { finish(device, pid: nil, terminate: false) }
             return true
         }
     }
@@ -179,16 +178,14 @@ public final class PtySession {
     public func clipboardText() -> String? { Self.clipboardText() }
     public func copyToClipboard(_ text: String) { Self.setClipboardText(text) }
 
-    private func reap(_ pid: pid_t, options: Int32) -> Bool {
+    private static func reap(_ pid: pid_t, options: Int32) -> Bool {
         var status: Int32 = 0
         var result: pid_t
         repeat { result = waitpid(pid, &status, options) } while result < 0 && errno == EINTR
-        guard result == pid || (result < 0 && errno == ECHILD) else { return false }
-        childPID = nil
-        return true
+        return result == pid || (result < 0 && errno == ECHILD)
     }
 
-    private func finish(_ device: Master) {
+    private func finish(_ device: Master, pid: pid_t?, terminate: Bool) {
         readOutput(device, limit: 65536)
         processSource?.cancel()
         processSource = nil
@@ -198,24 +195,35 @@ public final class PtySession {
         writeSource = nil
         pending = Data()
         master = nil
-        if let handler = exitHandler { DispatchQueue.main.async { handler() } }
+        childPID = nil
+        // Detach on the session queue before transferring sole ownership of the PID to the reaper.
+        DispatchQueue.global(qos: .utility).async { [handler = exitHandler] in
+            if let pid {
+                if terminate {
+                    Self.stopChild(pid)
+                } else {
+                    _ = Self.reap(pid, options: 0)
+                }
+            }
+            if let handler { DispatchQueue.main.async { handler() } }
+        }
+    }
+
+    private static func stopChild(_ pid: pid_t) {
+        if reap(pid, options: WNOHANG) { return }
+        kill(pid, SIGTERM)
+        for _ in 0..<10 {
+            if reap(pid, options: WNOHANG) { return }
+            usleep(20_000)
+        }
+        kill(pid, SIGKILL)
+        _ = reap(pid, options: 0)
     }
 
     public func terminate() {
         synchronized {
             guard let pid = childPID, let master else { return }
-            if !reap(pid, options: WNOHANG) {
-                kill(pid, SIGTERM)
-                for _ in 0..<10 {
-                    if reap(pid, options: WNOHANG) { break }
-                    usleep(20_000)
-                }
-                if childPID != nil {
-                    kill(pid, SIGKILL)
-                    guard reap(pid, options: 0) else { return }
-                }
-            }
-            finish(master)
+            finish(master, pid: pid, terminate: true)
         }
     }
 }

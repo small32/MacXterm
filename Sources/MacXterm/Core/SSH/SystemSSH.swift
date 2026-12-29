@@ -44,11 +44,16 @@ public final class SystemSSHSession: @unchecked Sendable {
     private var askpassCleanup: (() -> Void)?
 
     /// hostKeys 必须已经由调用方通过 HostKeyConfirmation 确认；start 会写入 0600 临时 known_hosts 并在结束/失败时删除。
-    public init(config: SSHConfig, hostKeys: [HostKeyLine],
-                material: SystemSSHSupport.SystemSSHHostKeyMaterial? = nil) throws {
+    public convenience init(config: SSHConfig, hostKeys: [HostKeyLine],
+                            material: SystemSSHSupport.SystemSSHHostKeyMaterial? = nil) throws {
         guard let plan = SystemSSHSupport.systemSSHAuthentication(for: config.authMethod) else {
             throw SSHError.invalidConfig("该认证方式不使用系统 SSH")
         }
+        try self.init(config: config, hostKeys: hostKeys, material: material, plan: plan)
+    }
+
+    init(config: SSHConfig, hostKeys: [HostKeyLine],
+         material: SystemSSHSupport.SystemSSHHostKeyMaterial?, plan: SystemSSHAuthPlan) throws {
         try SystemSSHSupport.validateConfig(config)
         let effectiveKeys = material?.flatKeys ?? hostKeys
         guard !effectiveKeys.isEmpty else { throw SSHError.hostKeyRejected }

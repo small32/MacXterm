@@ -31,8 +31,12 @@ public final class MXSSHReconnectController: @unchecked Sendable {
     private let onOutput: OutputHandler?
     private let onExit: ExitHandler?
     private let onStateChange: StateHandler?
-    private let cols: UInt16
-    private let rows: UInt16
+    private var size: (cols: UInt16, rows: UInt16)
+    private var shellStarted = false
+    private var hint: String?
+
+    var backendHint: String? { lock.withLock { hint } }
+    var terminalSize: (cols: UInt16, rows: UInt16) { lock.withLock { size } }
 
     private let lock = NSLock()
     private var isStopped = true
@@ -56,8 +60,7 @@ public final class MXSSHReconnectController: @unchecked Sendable {
                 onExit: ExitHandler? = nil,
                 onStateChange: StateHandler? = nil) {
         self.config = config
-        self.cols = cols
-        self.rows = rows
+        self.size = (cols, rows)
         self.hostKeyConfirmation = hostKeyConfirmation ?? Self.defaultHostKeyConfirmation(host: config.host)
         self.onConnected = onConnected
         self.onOutput = onOutput
@@ -156,34 +159,61 @@ public final class MXSSHReconnectController: @unchecked Sendable {
         manager.retryNow()
     }
 
-    public func write(_ data: Data) {
+    @discardableResult
+    public func write(_ data: Data) -> Bool {
+        guard manager.isConnected else { return false }
         lock.lock()
-        let shell = isStopped ? nil : session
-        let systemShell = isStopped ? nil : systemSession
+        let shell = isStopped || disconnectHandled ? nil : session
+        let systemShell = isStopped || disconnectHandled ? nil : systemSession
         lock.unlock()
-        if let shell {
+        if let shell, shell.isRunning {
             shell.write(data: data)
+        } else if let systemShell, systemShell.isRunning {
+            systemShell.write(data: data)
         } else {
-            systemShell?.write(data: data)
+            return false
         }
+        return true
     }
 
     public func resize(cols: UInt16, rows: UInt16) {
-        lock.lock()
-        let shell = isStopped ? nil : session
-        let systemShell = isStopped ? nil : systemSession
-        lock.unlock()
-        if let shell {
-            shell.resize(cols: cols, rows: rows)
-        } else {
-            systemShell?.resize(cols: cols, rows: rows)
+        guard cols > 0, rows > 0 else { return }
+        lock.withLock {
+            size = (cols, rows)
+            if shellStarted && !isStopped { applySizeLocked() }
+        }
+    }
+
+    private func applySizeLocked() {
+        session?.resize(cols: size.cols, rows: size.rows)
+        systemSession?.resize(cols: size.cols, rows: size.rows)
+    }
+
+    private func syncSizeAfterStart(gen: UInt64, initial: (UInt16, UInt16)) {
+        lock.withLock {
+            guard !isStopped, generation == gen else { return }
+            shellStarted = true
+            if size != initial { applySizeLocked() }
         }
     }
 
     private func performAttempt() async throws {
         let gen = try prepareAttempt()
-        if SystemSSHSupport.requiresSystemSSH(config.authMethod) {
-            try await openSystemConnection(gen: gen)
+        let plan = SystemSSHSupport.systemSSHAuthentication(for: config.authMethod)
+        let backendHint = plan == nil ? SSHConfigOptInStatus.detectForPureSwift().statusBarHint
+            : "加密私钥使用系统 ssh 认证（临时 known_hosts 严格校验）"
+        try lock.withLock {
+            guard generation == gen, !isStopped else { throw SSHError.notConnected }
+            hint = backendHint
+        }
+        if backendHint != nil {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isCurrent(gen), case .connecting = self.state else { return }
+                self.onStateChange?(self.state)
+            }
+        }
+        if let plan {
+            try await openSystemConnection(gen: gen, plan: plan)
             return
         }
         // 纯 Swift NIOSSH 不读取 ssh_config；记录状态供状态栏明确告知用户 opt-in 未生效。
@@ -201,6 +231,7 @@ public final class MXSSHReconnectController: @unchecked Sendable {
         guard !isStopped else { throw SSHError.notConnected }
         generation &+= 1
         disconnectHandled = false
+        hint = nil
         return generation
     }
 
@@ -243,7 +274,9 @@ public final class MXSSHReconnectController: @unchecked Sendable {
         self.session = shell
         lock.unlock()
         do {
-            try shell.start(cols: cols, rows: rows)
+            let initial = terminalSize
+            try shell.start(cols: initial.cols, rows: initial.rows)
+            syncSizeAfterStart(gen: gen, initial: initial)
         } catch {
             closeCurrent()
             throw error
@@ -261,10 +294,7 @@ public final class MXSSHReconnectController: @unchecked Sendable {
     }
 
     /// 系统 ssh 路径：keyscan 取公钥 → 复用 hostKeyConfirmation 与已批准指纹缓存确认 → PTY 启动 ssh。
-    private func openSystemConnection(gen: UInt64) async throws {
-        guard SystemSSHSupport.systemSSHAuthentication(for: config.authMethod) != nil else {
-            throw SSHError.unsupported("该认证方式不支持系统 SSH")
-        }
+    private func openSystemConnection(gen: UInt64, plan: SystemSSHAuthPlan) async throws {
         guard isCurrent(gen) else { throw SSHError.notConnected }
         closeCurrent()
 
@@ -295,7 +325,7 @@ public final class MXSSHReconnectController: @unchecked Sendable {
             throw SSHError.notConnected
         }
 
-        let shell = try SystemSSHSession(config: config, hostKeys: material.flatKeys, material: material)
+        let shell = try SystemSSHSession(config: config, hostKeys: material.flatKeys, material: material, plan: plan)
         shell.onOutput = { [weak self] data in
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isCurrent(gen) else { return }
@@ -315,7 +345,9 @@ public final class MXSSHReconnectController: @unchecked Sendable {
         }
         setSystemSession(shell)
         do {
-            try shell.start(cols: cols, rows: rows)
+            let initial = terminalSize
+            try shell.start(cols: initial.cols, rows: initial.rows)
+            syncSizeAfterStart(gen: gen, initial: initial)
         } catch {
             closeCurrent()
             throw error
@@ -466,6 +498,7 @@ public final class MXSSHReconnectController: @unchecked Sendable {
 
     private func closeCurrent() {
         lock.lock()
+        shellStarted = false
         let oldSession = session
         let oldConnection = connection
         let oldSystemSession = systemSession

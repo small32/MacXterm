@@ -540,7 +540,7 @@ public final class TermScreen {
             privateMarker = first
             body.removeFirst()
         }
-        let parts = body.isEmpty ? [] : body.split(separator: ";").map(String.init)
+        let parts = body.isEmpty ? [] : body.split(separator: ";", omittingEmptySubsequences: false).map(String.init)
         func p(_ i: Int, _ def: Int) -> Int {
             guard i < parts.count, !parts[i].isEmpty, let v = Int(parts[i]) else { return def }
             return v
