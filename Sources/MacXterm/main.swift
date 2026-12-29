@@ -26,13 +26,17 @@ func main() {
         print("MacXterm — MobaXterm 风格的个人研究用终端（macOS 原生 Swift 实现）")
         print("功能：会话格式解码/导入导出、PTY 终端、SFTP 文件浏览")
     case "decode":
-        guard args.count > 2 else {
+        guard args.count == 3 else {
             print("用法: MacXterm decode <会话串>")
-            return
+            exit(2)
         }
         let value = args[2]
         switch BookmarkRecord.decode(value) {
         case .success(let r):
+            guard r.encode() == value else {
+                print("解码失败：会话串无法原样还原")
+                exit(1)
+            }
             print("协议: \(r.kind?.displayName ?? "未知") (类型码 \(r.typeCode))")
             print("布局: \(r.layout)")
             print("主机: \(r.host ?? "-")")
@@ -40,14 +44,14 @@ func main() {
             print("用户: \(r.user ?? "-")")
             print("代理端口: \(r.proxyPort.map(String.init) ?? "-")")
             print("字段数: \(r.fields.count)")
-            assert(r.encode() == value, "往返自检失败")
         case .failure(let e):
             print("解码失败: \(e)")
+            exit(1)
         }
     case "import":
         guard args.count == 3 || (args.count == 4 && args[3] == "--replace") else {
             print("用法: MacXterm import <MobaXterm.ini> [--replace]（默认仅新增，--replace 替换整个会话库）")
-            return
+            exit(2)
         }
         var service = SessionService()
         do {
@@ -55,28 +59,30 @@ func main() {
             print("已导入 \(n) 个会话到 \(storeURL().path)")
         } catch {
             print("导入失败: \(error)")
+            exit(1)
         }
     case "export":
-        guard args.count > 2 else {
+        guard args.count == 3 || (args.count == 5 && args[3] == "--template") else {
             print("用法: MacXterm export <输出.ini> [--template <模板.ini>]")
-            return
+            exit(2)
         }
         var store: SessionStore
         switch SessionStore.load(from: storeURL()) {
         case .success(let (s, _)): store = s
         case .failure(let e):
             print("读取存储失败: \(e)")
-            return
+            exit(1)
         }
         let service = SessionService(store: store)
         let template: URL? = args.count > 4 && args[3] == "--template"
             ? URL(fileURLWithPath: args[4]) : nil
         do {
             let result = try service.exportINI(template: template)
-            try result.data.write(to: URL(fileURLWithPath: args[2]))
+            try result.data.write(to: URL(fileURLWithPath: args[2]), options: .atomic)
             print("已导出 \(result.count) 个会话")
         } catch {
-            print("导出失败: \(error)")
+            print("导出失败: \(error.localizedDescription)")
+            exit(1)
         }
     case "list":
         switch SessionStore.load(from: storeURL()) {
@@ -89,10 +95,15 @@ func main() {
             }
         case .failure(let e):
             print("读取失败: \(e)")
+            exit(1)
         }
     case "recent":
         // MacXterm recent [数量]：按最近使用时间倒序
         let limit = args.count > 2 ? Int(args[2]) : nil
+        guard args.count == 2 || (args.count == 3 && (limit ?? -1) >= 0) else {
+            print("用法: MacXterm recent [非负整数]")
+            exit(2)
+        }
         loadStoreAndSave { store in
             let sessions = store.recent(limit: limit)
             if sessions.isEmpty { print("(无最近使用记录)") }
@@ -104,15 +115,23 @@ func main() {
             }
         }
     case "touch":
-        guard args.count > 2 else {
+        guard args.count == 3 else {
             print("用法: MacXterm touch <会话路径或名称>")
-            return
+            exit(2)
         }
         do {
             var touched = false
             try SessionStore.update(at: storeURL()) { touched = $0.touch(args[2]) }
-            print(touched ? "已更新最近使用: \(args[2])" : "未找到会话: \(args[2])")
-        } catch { print("保存失败: \(error.localizedDescription)") }
+            if touched {
+                print("已更新最近使用: \(args[2])")
+            } else {
+                print("未找到唯一会话，请使用完整路径: \(args[2])")
+                exit(1)
+            }
+        } catch {
+            print("保存失败: \(error.localizedDescription)")
+            exit(1)
+        }
     case "rdp":
         guard args.count == 3 else {
             print("用法: MacXterm rdp <完整会话路径>")
@@ -131,6 +150,7 @@ func main() {
         exit(result.status)
     default:
         print("用法: MacXterm <about|decode VALUE|import INI [--replace]|export OUT [--template INI]|list|recent [N]|touch IDENT|rdp PATH|credential set-password|set-passphrase|delete|status IDENT|ssh-config PATH --check>")
+        if !["help", "--help", "-h"].contains(cmd) { exit(2) }
     }
 }
 
@@ -142,14 +162,15 @@ private func loadStoreAndSave(_ body: (SessionStore) -> Void) {
         body(store)
     case .failure(let e):
         print("读取失败: \(e)")
+        exit(1)
     }
 }
 
 /// 凭据命令：秘密只从标准输入读取（避免出现在进程参数/历史中），不打印秘密值。
 private func handleCredential(_ args: [String]) {
-    guard args.count > 3 else {
+    guard args.count == 4 else {
         print("用法: MacXterm credential <set-password|set-passphrase|delete|status> <会话>")
-        return
+        exit(2)
     }
     let action = args[2]
     let ident = args[3]
@@ -158,7 +179,7 @@ private func handleCredential(_ args: [String]) {
     case .success(let (store, _)): service.store = store
     case .failure(let e):
         print("读取存储失败: \(e)")
-        return
+        exit(1)
     }
     let credentials = KeychainCredentialStore()
     do {
@@ -174,7 +195,7 @@ private func handleCredential(_ args: [String]) {
         case "delete":
             guard let key = service.store.find(ident: ident) else {
                 print("未找到会话: \(ident)")
-                return
+                exit(1)
             }
             var removed = false
             try SessionStore.update(at: storeURL()) { removed = $0.remove(key: key) }
@@ -183,20 +204,23 @@ private func handleCredential(_ args: [String]) {
                 print("已删除会话及其凭据: \(ident)")
             } else {
                 print("未找到会话: \(ident)")
+                exit(1)
             }
         case "status":
             guard let key = service.store.find(ident: ident) else {
                 print("未找到会话: \(ident)")
-                return
+                exit(1)
             }
             let hasPwd = try credentials.secret(kind: .password, forSession: key) != nil
             let hasPass = try credentials.secret(kind: .keyPassphrase, forSession: key) != nil
             print("密码: \(hasPwd ? "已保存" : "无")\t私钥口令: \(hasPass ? "已保存" : "无")")
         default:
             print("未知凭据操作: \(action)")
+            exit(1)
         }
     } catch {
         print("凭据操作失败: \(error)")
+        exit(1)
     }
 }
 

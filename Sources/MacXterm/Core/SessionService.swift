@@ -108,9 +108,15 @@ public struct SessionService {
     /// 导出为 INI 字节：显式模板优先；否则用导入源 INI；都没有才新建。
     public func exportINI(template: URL? = nil) throws -> (data: Data, count: Int) {
         var entries: [(key: String, value: String)] = []
+        var keys = Set<String>()
         for s in store.list() {
             guard let rec = bookmark(for: s) else { continue }
-            entries.append((bookmarkKey(s), rec.encode()))
+            let key = bookmarkKey(s)
+            guard keys.insert(key).inserted else {
+                throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteFileExistsError,
+                              userInfo: [NSLocalizedDescriptionKey: "多个会话导出为同一书签：\(key)，请先重命名"])
+            }
+            entries.append((key, rec.encode()))
         }
         guard !entries.isEmpty else { throw CodecError.empty }
 

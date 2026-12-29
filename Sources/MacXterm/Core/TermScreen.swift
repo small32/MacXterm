@@ -347,9 +347,14 @@ public final class TermScreen {
             }
             return
         case .oscEscape:
-            // ESC \ 结束 OSC；其他 ESC 后续序列开始新序列。
-            if ch == "\\" { finishOSC() }
-            state = .normal
+            // ESC \ 结束 OSC；其他字符时前面的 ESC 已开始新序列，把 ch 按引导符重新处理。
+            if ch == "\\" {
+                finishOSC()
+                state = .normal
+            } else {
+                state = .escape
+                handleEscape(ch)
+            }
             return
         case .charset:
             state = .normal
@@ -438,7 +443,7 @@ public final class TermScreen {
         let top = scrollTop
         let bottom = scrollBottom
         guard top <= bottom, top >= 0, bottom < rows else { return }
-        if top == 0 && !isAlternateScreen {
+        if top == 0 && bottom == rows - 1 && !isAlternateScreen {
             let removed = lines.removeFirst()
             scrollback.append(removed)
             if scrollback.count > maxScrollback {
@@ -724,7 +729,8 @@ public final class TermScreen {
                 bg = UInt8(code - 100 + 8); bgColor = .palette(bg)
             case 38, 48:
                 let isForeground = code == 38
-                if i < parts.count, parts[i] == "5", i + 1 < parts.count {
+                let kind = i < parts.count ? Int(parts[i]) : nil
+                if kind == 5, i + 1 < parts.count {
                     let idx = max(0, min(255, Int(parts[i + 1]) ?? 0))
                     let color = TermColor.palette(UInt8(idx))
                     if isForeground {
@@ -735,7 +741,7 @@ public final class TermScreen {
                         bg = idx < 16 ? UInt8(idx) : 16
                     }
                     i += 2
-                } else if i < parts.count, parts[i] == "2", i + 3 < parts.count {
+                } else if kind == 2, i + 3 < parts.count {
                     let r = UInt8(max(0, min(255, Int(parts[i + 1]) ?? 0)))
                     let g = UInt8(max(0, min(255, Int(parts[i + 2]) ?? 0)))
                     let b = UInt8(max(0, min(255, Int(parts[i + 3]) ?? 0)))
@@ -746,12 +752,14 @@ public final class TermScreen {
                         bgColor = color; bg = 16
                     }
                     i += 4
-                }
-                // 其他 38/48 子模式忽略
-                while i < parts.count {
-                    let nxt = Int(parts[i]) ?? 0
-                    if nxt == 38 || nxt == 48 { break }
-                    i += 1
+                } else {
+                    // 其他 38/48 子模式忽略：跳到下一个 38/48 或结尾；
+                    // 解析成功后必须直接返回外层循环，不能吞掉其后的合法参数。
+                    while i < parts.count {
+                        let nxt = Int(parts[i]) ?? 0
+                        if nxt == 38 || nxt == 48 { break }
+                        i += 1
+                    }
                 }
             default: break
             }

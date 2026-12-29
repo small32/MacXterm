@@ -464,9 +464,10 @@ public final class MXForwardingPanelController: MXLongTailPanelController {
             backgroundToken = UUID()
             setStatus("已启动 \(config.user)@\(config.host)（关闭面板不会中断转发）")
             monitor?.invalidate()
-            monitor = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            monitor = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in
                 MainActor.assumeIsolated {
-                    guard let self, let current = self.session, !current.isRunning else { return }
+                    guard let self else { timer.invalidate(); return }
+                    guard let current = self.session, !current.isRunning else { return }
                     if let token = self.backgroundToken { Self.backgroundPanels.removeValue(forKey: token) }
                     self.session = nil
                     self.setStatus("转发进程已退出（状态 \(current.exitStatus.map(String.init) ?? "-")）")
@@ -534,6 +535,8 @@ public final class MXSerialPanelController: MXLongTailPanelController {
 
     private func buildUI() {
         devicePopup.widthAnchor.constraint(equalToConstant: 420).isActive = true
+        devicePopup.target = self
+        devicePopup.action = #selector(updateControls)
         baudPopup.addItems(withTitles: ["9600", "19200", "38400", "57600", "115200", "230400", "460800", "921600"])
         baudPopup.selectItem(withTitle: "115200")
         dataBitsPopup.addItems(withTitles: ["8", "7", "6", "5"])
@@ -764,11 +767,10 @@ private final class MXPeerHandlerBox {
 }
 
 private final class MXZModemRunner {
-    private let transfer: ZModemTransfer
+    private let transfer: any ZModemEngine
     private let writeToPeer: (Data) -> Bool
     private let lock = NSLock()
-    private var readDone = false
-    private var peerDone = false
+    private let writer = DispatchQueue(label: "MacXterm.ZModem.panel.writer")
     private var finished = false
     private var cancelled = false
     private var firstError: Error?
@@ -778,17 +780,18 @@ private final class MXZModemRunner {
     private let onSuccess: ([URL]) -> Void
     private let onFailure: (Error) -> Void
 
-    init(direction: ZModemTransfer.Direction, transport: MXZModemTransport,
+    init(transfer: any ZModemEngine, transport: MXZModemTransport,
          onProgress: @escaping (Int, Int) -> Void,
          onSuccess: @escaping ([URL]) -> Void,
-         onFailure: @escaping (Error) -> Void) throws {
-        // 读写阻塞调用分置不同 worker：readForPeer 在读取线程，writeFromPeer 由对端回调触发。
-        self.transfer = try ZModemTransfer(direction)
+         onFailure: @escaping (Error) -> Void) {
+        self.transfer = transfer
         self.writeToPeer = transport.writeToPeer
         self.onProgress = onProgress
         self.onSuccess = onSuccess
         self.onFailure = onFailure
-        transport.setPeerDataHandler { [weak self] data in self?.receive(data) }
+        transport.setPeerDataHandler { [weak self] data in
+            self?.writer.async { [weak self] in self?.receive(data) }
+        }
     }
 
     func start() {
@@ -799,13 +802,13 @@ private final class MXZModemRunner {
                     guard let chunk = try self.transfer.readForPeer() else { break }
                     self.addOutbound(chunk.count)
                     guard self.writeToPeer(chunk) else {
-                        self.markReadDone(MXLongTailActionError.peerClosed)
+                        self.endRead(MXLongTailActionError.peerClosed)
                         return
                     }
                 }
-                self.markReadDone(nil)
+                self.endRead(nil)
             } catch {
-                self.markReadDone(error)
+                self.endRead(error)
             }
         }
     }
@@ -818,8 +821,9 @@ private final class MXZModemRunner {
     private var isCancelled: Bool { lock.withLock { cancelled } }
 
     private func receive(_ data: Data?) {
+        guard !lock.withLock({ cancelled || finished }) else { return }
         guard let data else {
-            markPeerDone(nil)
+            failWrite(MXLongTailActionError.peerClosed)
             return
         }
         do {
@@ -827,7 +831,7 @@ private final class MXZModemRunner {
             let total = lock.withLock { inbound += data.count; return (outbound, inbound) }
             onProgress(total.0, total.1)
         } catch {
-            markPeerDone(error)
+            failWrite(error)
         }
     }
 
@@ -836,37 +840,29 @@ private final class MXZModemRunner {
         onProgress(total.0, total.1)
     }
 
-    private func markReadDone(_ error: Error?) {
-        let shouldFinish = lock.withLock {
+    private func endRead(_ error: Error?) {
+        lock.withLock {
             if let error, firstError == nil { firstError = error }
-            readDone = true
-            return shouldFinalizeLocked()
-        }
-        if shouldFinish { finalize() }
-    }
-
-    private func markPeerDone(_ error: Error?) {
-        let shouldFinish = lock.withLock {
-            if let error, firstError == nil { firstError = error }
-            peerDone = true
-            return shouldFinalizeLocked()
-        }
-        if shouldFinish { finalize() }
-    }
-
-    private func shouldFinalizeLocked() -> Bool {
-        guard !finished else { return false }
-        if cancelled || (readDone && peerDone) {
             finished = true
-            return true
         }
-        return false
+        // 手工中继没有独立的对端 EOF；输出排空后，在所有在途写操作之后关闭输入。
+        writer.async { self.finalize() }
+    }
+
+    private func failWrite(_ error: Error) {
+        lock.withLock { if firstError == nil { firstError = error } }
+        transfer.cancel()
     }
 
     private func finalize() {
         let error = lock.withLock { firstError }
+        if isCancelled {
+            _ = try? transfer.finish()
+            return
+        }
         if let error {
             transfer.cancel()
+            _ = try? transfer.finish()
             onFailure(error)
             return
         }
@@ -884,6 +880,8 @@ public final class MXZModemPanelController: MXLongTailPanelController {
     private let injectedTransport: MXZModemTransport?
     private let handlerBox = MXPeerHandlerBox()
     private var runner: MXZModemRunner?
+    private var transferID: UUID?
+    var makeEngine: (ZModemTransfer.Direction) throws -> any ZModemEngine = { try ZModemTransfer($0) }
     public var onStatus: ((String) -> Void)?
     /// 当前目标终端窗格（与发送授权绑定）；宿主在 showZModem 时传入，nil 时选择只回填路径不授权。
     public var targetPaneID: UUID?
@@ -1024,11 +1022,15 @@ public final class MXZModemPanelController: MXLongTailPanelController {
         let direction: ZModemTransfer.Direction = modePopup.indexOfSelectedItem == 0
             ? .send(url) : .receive(into: url)
         do {
-            runner = try MXZModemRunner(
-                direction: direction,
+            let engine = try makeEngine(direction)
+            let id = UUID()
+            transferID = id
+            runner = MXZModemRunner(
+                transfer: engine,
                 transport: effectiveTransport,
                 onProgress: { [weak self] outBytes, inBytes in
                     DispatchQueue.main.async {
+                        guard self?.transferID == id else { return }
                         self?.progress.isIndeterminate = false
                         self?.progress.doubleValue = min(1, Double(outBytes + inBytes) / 65_536)
                         self?.progressLabel.stringValue = "↗ \(outBytes) 字节 · ↙ \(inBytes) 字节"
@@ -1036,6 +1038,8 @@ public final class MXZModemPanelController: MXLongTailPanelController {
                 },
                 onSuccess: { [weak self] files in
                     DispatchQueue.main.async {
+                        guard self?.transferID == id else { return }
+                        self?.transferID = nil
                         self?.runner = nil
                         self?.finishUI()
                         self?.setStatus("传输完成，已发布 \(files.count) 个文件：\(files.map(\.lastPathComponent).joined(separator: "、"))")
@@ -1043,6 +1047,8 @@ public final class MXZModemPanelController: MXLongTailPanelController {
                 },
                 onFailure: { [weak self] error in
                     DispatchQueue.main.async {
+                        guard self?.transferID == id else { return }
+                        self?.transferID = nil
                         self?.runner = nil
                         self?.finishUI()
                         self?.setStatus("传输失败：\(error.localizedDescription)")
@@ -1064,6 +1070,7 @@ public final class MXZModemPanelController: MXLongTailPanelController {
 
     @objc private func cancelTransfer() {
         guard let runner else { return }
+        transferID = nil
         runner.cancel()
         self.runner = nil
         finishUI()
@@ -1151,7 +1158,7 @@ struct MXVNCScrollAccumulator {
     }
 }
 
-private final class MXVNCFrameView: NSView {
+final class MXVNCFrameView: NSView {
     var image: CGImage?
     var onPointer: ((Int, Int, UInt8, Bool) -> Void)?
     var onWheel: ((Int, Int) -> Void)?
@@ -1220,25 +1227,36 @@ private final class MXVNCFrameView: NSView {
         if event.phase == .ended || event.phase == .cancelled { scrollAccumulator.reset() }
     }
 
-    private func keysym(for event: NSEvent) -> UInt32? {
+    func keysym(for event: NSEvent) -> UInt32? {
         switch event.keyCode {
         case 36: return 0xff0d          // Return
         case 48: return 0xff09          // Tab
         case 51: return 0xff08          // BackSpace
         case 53: return 0xff1b          // Escape
-        case 117: return 0xff7f         // Delete
+        case 117: return 0xffff         // Delete
         case 115: return 0xff50         // Home
         case 119: return 0xff57         // End
         case 116: return 0xff55         // PageUp
         case 121: return 0xff56         // PageDown
         case 123: return 0xff51         // Left
-        case 124: return 0xff54         // Right
-        case 125: return 0xff52         // Up
-        case 126: return 0xff53         // Down
-        case 122...131: return 0xffbe + UInt32(event.keyCode - 122) // F1–F10
+        case 124: return 0xff53         // Right
+        case 125: return 0xff54         // Down
+        case 126: return 0xff52         // Up
+        case 122: return 0xffbe         // F1
+        case 120: return 0xffbf         // F2
+        case 99: return 0xffc0          // F3
+        case 118: return 0xffc1         // F4
+        case 96: return 0xffc2          // F5
+        case 97: return 0xffc3          // F6
+        case 98: return 0xffc4          // F7
+        case 100: return 0xffc5         // F8
+        case 101: return 0xffc6         // F9
+        case 109: return 0xffc7         // F10
+        case 103: return 0xffc8         // F11
+        case 111: return 0xffc9         // F12
         default: break
         }
-        if let scalar = event.characters?.unicodeScalars.first, (0x20...0x7e).contains(scalar.value) {
+        if let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first, (0x20...0x7e).contains(scalar.value) {
             return UInt32(scalar.value)
         }
         return nil
@@ -1262,10 +1280,7 @@ private final class MXVNCFrameView: NSView {
         for key in modifiers.reversed() { onModifiers?(key, false) }
     }
 
-    override func keyUp(with event: NSEvent) {
-        guard let keysym = keysym(for: event) else { return }
-        onKey?(keysym, false)
-    }
+    override func keyUp(with event: NSEvent) {}
 
     override func flagsChanged(with event: NSEvent) {
         let pressed = activeModifiers(event.modifierFlags)

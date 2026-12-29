@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import argparse
-import plistlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -67,13 +67,21 @@ def main() -> int:
         else:
             notes.append("stapler validate 通过")
 
-    freerdp = app / "Contents/Resources/FreeRDP/bin/sdl-freerdp"
-    if freerdp.is_file():
-        freerdp_archs = archs_of(freerdp)
-        notes.append(f"内置 FreeRDP 架构：{', '.join(sorted(freerdp_archs)) or '未知'}")
-        if args.require_universal and not {"arm64", "x86_64"} <= freerdp_archs:
-            problems.append("内置 FreeRDP 不是 Universal；需用同时含 arm64/x86_64 的 FreeRDP 构建")
-    else:
+    freerdp_bin = app / "Contents/Resources/FreeRDP/bin"
+    clients = [freerdp_bin / name for name in ("sdl-freerdp3", "sdl-freerdp", "xfreerdp3", "xfreerdp")
+               if (freerdp_bin / name).is_file() and os.access(freerdp_bin / name, os.X_OK)]
+    for client in clients:
+        client_archs = archs_of(client)
+        notes.append(f"内置 FreeRDP（{client.name}）架构：{', '.join(sorted(client_archs)) or '未知'}")
+        if args.require_universal and not {"arm64", "x86_64"} <= client_archs:
+            problems.append(f"内置 FreeRDP（{client.name}）不是 Universal；需用同时含 arm64/x86_64 的 FreeRDP 构建")
+    if args.require_universal:
+        for library in sorted((freerdp_bin.parent / "lib").glob("*.dylib")):
+            if not {"arm64", "x86_64"} <= archs_of(library):
+                problems.append(f"FreeRDP 依赖 {library.name} 不是 Universal")
+    if freerdp_bin.is_dir() and not clients:
+        problems.append("内置 FreeRDP 目录没有可用的客户端")
+    elif not clients:
         notes.append("未内置 FreeRDP（仅 CLI 或按需使用系统安装）")
 
     for note in notes:

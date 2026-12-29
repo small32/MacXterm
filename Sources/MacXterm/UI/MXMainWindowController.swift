@@ -66,6 +66,7 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
     private var themeMode: MXThemeMode = .dark
     private var rdpClients: [String: RDPClient] = [:]
     private var reconnectControllers: [UUID: MXSSHReconnectController] = [:]
+    private var signingStates: [UUID: SSHAgentSignState] = [:]
     private var zModemWatchdog = ZModemTransportWatchdog()
     private var zModemLifecycleTimer: DispatchSourceTimer?
     private let zModemLifecycleInterval: TimeInterval = 0.05
@@ -86,21 +87,18 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
 
     /// 按窗格注入 ZModem 发送配置：仅本窗格自己的候选/一次性授权生效，不跨标签、分屏或主机共享文件。
     private func configureZModemViews() {
+        let sendStore = zModemSendStore
         for case let view as MXTerminalView in splitView.subviews {
             let pane = view.paneID
             let destination = zModemDestination(for: pane)
             view.zModemPaneID = pane
-            view.zModemDestination = { [weak self] in self?.zModemDestination(for: pane) ?? destination }
+            view.zModemDestination = { destination }
             view.zModemSendCandidate = { [weak self] in self?.zModemSendCandidates[pane] }
-            view.zModemSendAuthorization = { [weak self] in
-                self?.zModemSendStore.validAuthorization(for: pane, destination: self?.zModemDestination(for: pane) ?? destination)
+            view.zModemSendAuthorization = {
+                sendStore.validAuthorization(for: pane, destination: destination)
             }
-            view.zModemCommitSendAuthorization = { [weak self] authorization in
-                self?.zModemSendStore.consumeAuthorization(authorization)
-            }
-            view.zModemRestoreSendAuthorization = { [weak self] authorization in
-                self?.zModemSendStore.restoreAuthorization(authorization)
-            }
+            view.zModemCommitSendAuthorization = sendStore.consumeAuthorization
+            view.zModemRestoreSendAuthorization = sendStore.restoreAuthorization
             view.zModemOnUserApproval = { [weak self] request, lifetime in
                 guard let self, self.zModemSendStore.approve(request, lifetime: lifetime) else { return }
                 self.zModemSendCandidates[pane] = request.file
@@ -120,9 +118,6 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
     private func zModemDestination(for pane: UUID) -> String {
         if let controller = reconnectControllers[pane] {
             return controller.destinationDisplay
-        }
-        if let key = tabManager.tabs.first(where: { $0.layout.paneIDs.contains(pane) })?.sessionPath?.key, !key.isEmpty {
-            return key
         }
         return "本地终端"
     }
@@ -199,6 +194,7 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
         cancelZModem(on: pane)
         splitView.discard(pane)
         reconnectControllers.removeValue(forKey: pane)?.stop()
+        signingStates.removeValue(forKey: pane)
         zModemSendStore.revoke(paneID: pane)
         zModemSendCandidates.removeValue(forKey: pane)
         zModemWatchdog.forget(pane)
@@ -345,7 +341,7 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
         sidebarDivider.frame = NSRect(x: MXMetrics.sidebarIconBar, y: 0, width: 1, height: sidebarH)
         let treeWidth = MXMetrics.sidebarWidth - MXMetrics.sidebarIconBar - 1
         sidebarScroll.frame = NSRect(x: MXMetrics.sidebarIconBar + 1, y: 0, width: treeWidth, height: sidebarH)
-        sessionTree.frame = NSRect(x: 0, y: 0, width: treeWidth, height: sidebarH)
+        sessionTree.frame = NSRect(x: 0, y: 0, width: treeWidth, height: max(sidebarH, sessionTree.rowsHeight))
         sftpPanel.frame = NSRect(x: MXMetrics.sidebarIconBar + 1, y: 0, width: treeWidth, height: sidebarH)
         toolbarSeparator.frame = NSRect(x: 0, y: MXMetrics.toolbarHeight - 1, width: root.toolbar.bounds.width, height: 1)
         homeView.frame = root.content.bounds
@@ -359,13 +355,18 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
         splitView.frame = root.content.bounds
         root.content.addSubview(homeView)
         root.content.addSubview(splitView)
-        splitView.onFocus = { [weak self] pane in self?.tabManager.selectPane(pane) }
+        splitView.onFocus = { [weak self] pane in
+            guard let self, !self.showingHome, self.tabManager.activeTab?.layout.paneIDs.contains(pane) == true else { return }
+            self.tabManager.selectPane(pane)
+            self.refreshPaneStatus(pane)
+        }
         splitView.onInput = { [weak self] pane, data in
             self?.tabManager.write(data: data, to: pane)
         }
         splitView.onResize = { [weak self] pane, cols, rows in
             guard let self else { return }
             self.tabManager.resize(pane, cols: cols, rows: rows)
+            guard !self.showingHome, self.tabManager.activeTab?.activePaneID == pane else { return }
             self.terminalSize = "\(cols)×\(rows)"
             self.updateDetail()
         }
@@ -416,6 +417,8 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
         showingHome = true
         homeView.isHidden = false
         splitView.isHidden = true
+        terminalSize = nil
+        updateDetail()
         root.statusBar.statusText = "就绪"
         renderTabs()
     }
@@ -446,8 +449,26 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
         splitView.render(layout: tab.layout, retaining: Set(tabManager.tabs.flatMap { $0.layout.paneIDs }))
         configureZModemViews()
         splitView.focus(paneID: tab.activePaneID)
-        root.statusBar.statusText = tab.sessionPath?.display ?? "本地终端"
+        refreshPaneStatus(tab.activePaneID)
         renderTabs()
+    }
+
+    private func refreshPaneStatus(_ pane: UUID) {
+        guard !showingHome, tabManager.activeTab?.activePaneID == pane, let view = zModemView(for: pane) else { return }
+        terminalSize = "\(view.screen.cols)×\(view.screen.rows)"
+        updateDetail()
+        if let state = signingStates[pane], case .waiting = state {
+            root.statusBar.statusText = "\(zModemDestination(for: pane)) · \(state.displayText)"
+            root.statusBar.actionTitle = "取消等待"
+            root.statusBar.onAction = { [weak self] in self?.reconnectControllers[pane]?.cancelAgentSigning() }
+        } else if view.zModemStatusText != nil {
+            displayTransferStatus(view)
+        } else if let controller = reconnectControllers[pane] {
+            let hint = controller.backendHint.map { " · \($0)" } ?? ""
+            root.statusBar.statusText = "\(controller.destinationDisplay) · \(describe(controller.state))\(hint)"
+        } else {
+            root.statusBar.statusText = "本地终端"
+        }
     }
 
     public func openSession(_ session: Session) {
@@ -455,11 +476,17 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
     }
 
     func recordSessionUse(_ requested: Session, quick: Bool = false) throws -> Session? {
-        let key = requested.path.key
+        var key = requested.path.key
         service.store = try SessionStore.update(at: storeURL) { current in
             if quick {
-                if current.sessions[key] == nil { current.add(requested) }
-                else { current.sessions[key]?.conn = requested.conn }
+                let legacy = "Quick-" + requested.conn.host
+                if let saved = current.sessions[legacy], saved.kind == .ssh, saved.conn == requested.conn {
+                    key = legacy
+                } else if let saved = current.sessions[key] {
+                    guard saved.kind == .ssh, saved.conn == requested.conn else {
+                        throw SSHError.invalidConfig("\(key) 已用于其他连接，未修改原会话")
+                    }
+                } else { current.add(requested) }
             }
             current.sessions[key]?.lastUsed = Date()
         }
@@ -479,8 +506,10 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
             return
         }
         switch session.kind {
-        case .localShell, .wsl:
+        case .localShell:
             if let tab = tabManager.createTab(sessionPath: session.path) { presentingTab(tab.id) }
+        case .wsl:
+            showAlert("macOS 无法直接启动 WSL，会话已保留，可导出到 Windows 使用。")
         case .ssh:
             connectSSH(session)
         case .rdp:
@@ -526,6 +555,8 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
                         self.zModemSendStore.revoke(paneID: pane)
                         self.zModemSendCandidates.removeValue(forKey: pane)
                     }
+                    if state == .connected || state == .disconnected { self.signingStates.removeValue(forKey: pane) }
+                    guard !self.showingHome, self.tabManager.activeTab?.activePaneID == pane else { return }
                     let optInHint = self.reconnectControllers[pane]?.backendHint
                     let suffix = optInHint.map { " · \($0)" } ?? ""
                     self.root.statusBar.statusText = "\(session.displayAddr) · \(self.describe(state))\(suffix)"
@@ -534,21 +565,15 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
         )
         controller.onAgentSigningState = { [weak self, weak controller] agentState in
             guard let self, let controller, self.reconnectControllers[pane] === controller else { return }
+            self.signingStates[pane] = agentState
+            guard !self.showingHome, self.tabManager.activeTab?.activePaneID == pane else { return }
             switch agentState {
             case .waiting:
-                self.root.statusBar.statusText = "\(session.displayAddr) · \(agentState.displayText)"
-                self.root.statusBar.actionTitle = "取消等待"
-                self.root.statusBar.onAction = { [weak self] in
-                    self?.reconnectControllers[pane]?.cancelAgentSigning()
-                }
+                self.refreshPaneStatus(pane)
             case .succeeded, .cancelled:
                 self.root.statusBar.statusText = "\(session.displayAddr) · \(agentState.displayText)"
-                self.root.statusBar.actionTitle = nil
-                self.root.statusBar.onAction = nil
             case .failed(let reason):
                 self.root.statusBar.statusText = "\(session.displayAddr) · ssh-agent 签名失败：\(reason)"
-                self.root.statusBar.actionTitle = nil
-                self.root.statusBar.onAction = nil
             }
         }
         reconnectControllers[pane] = controller
@@ -573,14 +598,22 @@ public final class MXMainWindowController: NSWindowController, NSWindowDelegate 
         }
     }
 
+    static func quickSession(_ value: String) -> Session? {
+        let parts = value.split(separator: "@", omittingEmptySubsequences: false)
+        guard (1...2).contains(parts.count), let last = parts.last,
+              !parts.contains(where: { $0.isEmpty }),
+              !value.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "\\" }) else { return nil }
+        let user = parts.count == 2 ? String(parts[0]) : NSUserName()
+        let name = "Quick-\(user)@\(last)"
+        return Session(path: SessionPath([name]), name: name, kind: .ssh,
+                       conn: ConnectionParams(host: String(last), port: 22, user: user))
+    }
+
     private func connectQuick(_ value: String) {
-        let parts = value.split(separator: "@")
-        let hostUser = parts.count == 2 ? String(parts[0]) : nil
-        let host = parts.count == 2 ? String(parts[1]) : value
-        guard !host.isEmpty else { return }
-        let name = "Quick-" + host
-        let session = Session(path: SessionPath([name]), name: name, kind: .ssh,
-                              conn: ConnectionParams(host: host, port: 22, user: hostUser))
+        guard let session = Self.quickSession(value) else {
+            showAlert("请使用 user@host 或 host 格式")
+            return
+        }
         openSession(session, quick: true)
     }
 
@@ -666,8 +699,18 @@ extension MXMainWindowController {
     }
     @objc private func zModemStatusDidChange(_ notification: Notification) {
         guard let view = notification.object as? MXTerminalView,
-              splitView.subviews.contains(where: { $0 === view }),
-              let text = view.zModemStatusText else { return }
+              splitView.subviews.contains(where: { $0 === view }) else { return }
+        if let summary = view.zModemSummary { recordZModemTransfer(view, summary: summary) }
+        if view.isZModemTransferActive {
+            startZModemLifecycleMonitor()
+        } else if !splitView.subviews.contains(where: { ($0 as? MXTerminalView)?.isZModemTransferActive == true }) {
+            stopZModemLifecycleMonitor()
+        }
+        refreshPaneStatus(view.paneID)
+    }
+
+    private func displayTransferStatus(_ view: MXTerminalView) {
+        guard let text = view.zModemStatusText else { return }
         root.statusBar.statusText = text
         if let summary = view.zModemSummary, summary.phase == .completed {
             let files = view.zModemLastCompletedFiles
@@ -680,7 +723,6 @@ extension MXMainWindowController {
             root.statusBar.onAction = { [weak self, weak view] in
                 if let view { self?.revealZModemFiles(view) }
             }
-            recordZModemTransfer(view, summary: summary)
         } else if let summary = view.zModemSummary, summary.phase == .cancelled || summary.phase == .failed {
             if summary.direction == .send, let file = view.zModemSourceFile {
                 let pane = view.paneID
@@ -688,19 +730,7 @@ extension MXMainWindowController {
                 root.statusBar.onAction = { [weak self] in
                     self?.retryZModemSend(on: pane, file: file, destination: summary.destination)
                 }
-            } else {
-                root.statusBar.actionTitle = nil
-                root.statusBar.onAction = nil
             }
-            recordZModemTransfer(view, summary: summary)
-        } else {
-            root.statusBar.actionTitle = nil
-            root.statusBar.onAction = nil
-        }
-        if view.isZModemTransferActive {
-            startZModemLifecycleMonitor()
-        } else if !splitView.subviews.contains(where: { ($0 as? MXTerminalView)?.isZModemTransferActive == true }) {
-            stopZModemLifecycleMonitor()
         }
     }
 
@@ -792,13 +822,13 @@ extension MXMainWindowController {
     }
 
     @objc func retrySSHAction() {
-        guard let pane = tabManager.activeTab?.activePaneID,
+        guard !showingHome, let pane = tabManager.activeTab?.activePaneID,
               let controller = reconnectControllers[pane] else { return }
         controller.retryNow()
     }
 
     @objc func stopSSHAction() {
-        guard let pane = tabManager.activeTab?.activePaneID,
+        guard !showingHome, let pane = tabManager.activeTab?.activePaneID,
               let controller = reconnectControllers[pane] else { return }
         controller.stop()
         root.statusBar.statusText = "已停止自动重连"

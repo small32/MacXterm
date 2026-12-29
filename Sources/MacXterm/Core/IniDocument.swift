@@ -166,8 +166,8 @@ private func splitLines(_ bytes: [UInt8]) -> [[UInt8]] {
     return result
 }
 
-/// GBK 解码：ASCII 直通 + 常用双字节区间；未覆盖的用 U+FFFD。
-/// 这里逐字节映射到 Latin-1 码点，保证往返保真。
+/// GBK 解码：ASCII 直通 + 常用双字节区间；非法尾字节时首字节按 Latin-1 原样保留。
+/// 这里逐字节映射到 Latin-1 码点，保证逐字节往返保真（GB18030 四字节序列等也不会丢字节）。
 private func gbkDecode(_ bytes: [UInt8]) -> String {
     var scalars = String.UnicodeScalarView()
     var i = 0
@@ -184,8 +184,8 @@ private func gbkDecode(_ bytes: [UInt8]) -> String {
                 scalars.append(UnicodeScalar(b2))
                 i += 2
             } else {
-                let replacement: Unicode.Scalar = "\u{FFFD}"
-                scalars.append(replacement)
+                // U+FFFD 编码时会退化成 "?" 丢失首字节；改为原样保留，尾字节下一轮独立解码
+                scalars.append(UnicodeScalar(b))
                 i += 1
             }
         } else {

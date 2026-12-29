@@ -414,6 +414,19 @@ final class RDPCertificateTests: XCTestCase {
         XCTAssertEqual(third.exitStatus, 0)
     }
 
+    func testExceptionUpdatePreservesUnreadableContentsAndDoesNotCacheFailedWrite() throws {
+        let dir = try tempDir("invalid-store")
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let url = URL(fileURLWithPath: dir).appendingPathComponent("exceptions.json")
+        let store = RDPCertificateExceptions(url: url)
+        let interrupted = Data("{\"entries\":[".utf8)
+        try interrupted.write(to: url)
+        XCTAssertThrowsError(try store.skip(host: "example.test", port: 3389, fingerprint: "ab:cd"))
+        XCTAssertFalse(store.isSkipped(host: "example.test", port: 3389))
+        XCTAssertThrowsError(try store.reset(host: "example.test", port: 3389))
+        XCTAssertEqual(try Data(contentsOf: url), interrupted)
+    }
+
     func testExceptionFileWriteFailureDoesNotBypassChangedCertificate() async throws {
         let dir = try tempDir("readonly-exception")
         defer { try? FileManager.default.removeItem(atPath: dir) }
@@ -432,15 +445,17 @@ final class RDPCertificateTests: XCTestCase {
         let store = RDPCertificateExceptions(url: url)
         XCTAssertTrue(store.isSkipped(host: "127.0.0.1", port: port))
         let client = try fakeClient(dir: dir, host: "127.0.0.1", port: port, certArg: "/cert:ignore")
-        var prompted = false
         do {
             _ = try await RDPClient(endpoint: try endpoint(host: "127.0.0.1", port: port),
                                     executable: client,
-                                    certificatePrompt: { _ in prompted = true; return true },
+                                    certificatePrompt: { _ in
+                                        XCTFail("写盘失败应直接抛错，而不是进入证书确认分支")
+                                        return false
+                                    },
                                     exceptions: store, password: { "test value" })
             XCTFail("例外写盘失败时不得启动 /cert:ignore")
         } catch {
-            XCTAssertFalse(prompted, "写盘失败应直接抛错，而不是进入证书确认分支")
+            XCTAssertTrue(error is CocoaError || error is POSIXError)
         }
     }
 

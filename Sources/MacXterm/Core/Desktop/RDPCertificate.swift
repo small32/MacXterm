@@ -55,8 +55,9 @@ public final class RDPCertificateExceptions: @unchecked Sendable {
     }
 
     private static func load(from url: URL) throws -> [String: Entry] {
-        guard FileManager.default.fileExists(atPath: url.path) else { return [:] }
-        let data = try Data(contentsOf: url)
+        let data: Data
+        do { data = try Data(contentsOf: url) }
+        catch CocoaError.fileReadNoSuchFile { return [:] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let file = try decoder.decode(File.self, from: data)
@@ -65,7 +66,7 @@ public final class RDPCertificateExceptions: @unchecked Sendable {
         return map
     }
 
-    private func save() throws {
+    private func save(_ entries: [String: Entry]) throws {
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
@@ -98,17 +99,18 @@ public final class RDPCertificateExceptions: @unchecked Sendable {
     /// 写入前以磁盘内容为准合并，避免多个实例互相覆盖对方的条目。
     public func skip(host: String, port: UInt16, fingerprint: String) throws {
         lock.lock(); defer { lock.unlock() }
-        entries = (try? Self.load(from: url)) ?? entries
-        entries[Self.key(host: host, port: port)] =
+        var updated = try Self.load(from: url)
+        updated[Self.key(host: host, port: port)] =
             Entry(host: host, port: port, fingerprint: fingerprint, skippedAt: Date())
-        try save()
+        try save(updated)
+        entries = updated
     }
 
     /// 清除某主机+端口的例外；文件保留。写入前以磁盘内容为准合并。
     public func reset(host: String, port: UInt16) throws {
         lock.lock(); defer { lock.unlock() }
-        entries = (try? Self.load(from: url)) ?? entries
+        entries = try Self.load(from: url)
         entries.removeValue(forKey: Self.key(host: host, port: port))
-        try save()
+        try save(entries)
     }
 }

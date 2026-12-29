@@ -118,6 +118,8 @@ public final class SystemSSHSession: @unchecked Sendable {
         if let material {
             knownHostsURL = material.knownHostsURL
             tempConfigURL = material.tempConfigURL
+            // material 的 known_hosts 同样由会话负责清理：启动失败与结束时一并删除，避免每次连接泄漏临时文件。
+            tempKnownHostsURL = material.knownHostsURL
         } else {
             knownHostsURL = try SystemSSHSupport.makeTemporaryKnownHosts(hostKeys: hostKeys, host: config.host, port: config.port)
             tempKnownHostsURL = knownHostsURL

@@ -162,8 +162,10 @@ public extension SftpClientProtocol {
 public final class LocalSftpClient: SftpClientProtocol {
     public let config: SftpConfig
     public private(set) var isConnected = false
+    private let root: String
 
     public init(root: String = NSHomeDirectory()) {
+        self.root = root
         self.config = SftpConfig(host: "localhost", port: 0, user: "local")
     }
 
@@ -171,7 +173,7 @@ public final class LocalSftpClient: SftpClientProtocol {
     public func disconnect() { isConnected = false }
 
     public func listDirectory(_ path: String) async throws -> [SftpEntry] {
-        let url = URL(fileURLWithPath: path.isEmpty ? NSHomeDirectory() : path)
+        let url = URL(fileURLWithPath: path.isEmpty ? root : path)
         let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
         let items = try FileManager.default.contentsOfDirectory(at: url,
                                                                 includingPropertiesForKeys: keys,
@@ -742,6 +744,8 @@ public final class RemoteSftpClient: SftpClientProtocol {
                                           sandbox: sandbox)
         } catch {
             guard sent > 0 else { throw error }
+            try checkCancelled()
+            guard partialPolicy == .cleanup else { throw error }
             // 已有临时文件无法续写：清理后从头开始。
             _ = try? await send({ SFTPWire.encodeRemove(id: $0, path: partPath) },
                                 sandbox: sandbox, ignoreCancellation: true, timeout: cleanupTimeout)
@@ -828,8 +832,8 @@ public final class RemoteSftpClient: SftpClientProtocol {
                 return false
             }
             let notice = restored == true
-                ? "替换目标失败，已恢复原文件；临时文件保留供重试"
-                : "替换目标失败且恢复原文件失败，请手动从备份 \(backup) 恢复；临时文件保留供重试"
+                ? "替换目标失败，已恢复原文件"
+                : "替换目标失败且恢复原文件失败，请手动从备份 \(backup) 恢复"
             throw SftpError.protocolError(notice)
         default:
             throw SftpError.protocolError("RENAME 响应类型无效")

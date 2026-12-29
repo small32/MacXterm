@@ -174,6 +174,36 @@ final class MXUITests: XCTestCase {
 
     // MARK: - MXSessionTreeView
 
+    func testSessionAndFolderWithSameNameBothRemainAccessible() {
+        let tree = MXSessionTreeView(frame: .zero)
+        let parent = fixtureSession("Ops", path: ["Ops"])
+        let child = fixtureSession("db", path: ["Ops", "db"])
+        for sessions in [[parent, child], [child, parent]] {
+            tree.reload(sessions: sessions)
+            XCTAssertEqual(Set(tree.visibleRows.compactMap { $0.session?.path.key }), Set([parent.path.key, child.path.key]))
+            XCTAssertEqual(tree.visibleRows.count, 3)
+            tree.reload(sessions: sessions, filter: "db")
+            XCTAssertEqual(tree.frame.height, 2 * MXMetrics.treeRowHeight)
+        }
+    }
+
+    @MainActor
+    func testSidebarKeepsLongSessionListScrollableAfterResize() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        var store = SessionStore()
+        for i in 0..<100 { store.add(fixtureSession("s\(i)", path: ["s\(i)"])) }
+        try store.save(to: url)
+        let controller = MXMainWindowController(storeURL: url)
+        let root = try XCTUnwrap(controller.window?.contentView)
+        let tree = try XCTUnwrap(descendants(of: root).compactMap { $0 as? MXSessionTreeView }.first)
+        controller.window?.setContentSize(NSSize(width: 900, height: 650))
+        root.layoutSubtreeIfNeeded()
+        XCTAssertEqual(tree.frame.height, 100 * MXMetrics.treeRowHeight)
+        controller.reloadSessions(filter: "no-match")
+        XCTAssertEqual(tree.frame.height, tree.enclosingScrollView?.contentSize.height ?? 0)
+    }
+
     func testReloadBuildsTreeHierarchyAndSessionLeaves() {
         let tree = MXSessionTreeView(frame: NSRect(x: 0, y: 0, width: 204, height: 24))
         let sessions = [
@@ -281,6 +311,25 @@ final class MXUITests: XCTestCase {
     }
 
     // MARK: - MXTabStripView
+
+    func testResizingTabStripMakesEveryHiddenTabSelectable() throws {
+        let strip = MXTabStripView(frame: NSRect(x: 0, y: 0, width: 1600, height: 24))
+        let tabs = (0..<10).map { _ in MXTabStripView.TabItem(id: UUID(), title: "终端", isHome: false) }
+        strip.render(tabs: tabs, activeID: tabs.last?.id)
+        strip.setFrameSize(NSSize(width: 800, height: 24))
+        let overflow = try XCTUnwrap(strip.subviews.compactMap { $0 as? NSPopUpButton }.first)
+        XCTAssertFalse(overflow.isHidden)
+        let hidden = overflow.itemArray.compactMap { $0.representedObject as? UUID }
+        let visible = strip.subviews.compactMap { $0 as? NSButton }.filter { $0.toolTip == "关闭标签" }.map { tabs[$0.tag].id }
+        XCTAssertEqual(Set(hidden + visible), Set(tabs.map(\.id)))
+        XCTAssertTrue(visible.contains(tabs[9].id))
+        var selected: UUID?
+        strip.onSelectTab = { selected = $0 }
+        overflow.menu?.performActionForItem(at: 1)
+        XCTAssertEqual(selected, hidden.first)
+        strip.setFrameSize(NSSize(width: 1600, height: 24))
+        XCTAssertTrue(overflow.isHidden)
+    }
 
     func testRenderCreatesTabButtons() {
         let strip = MXTabStripView(frame: NSRect(x: 0, y: 0, width: 1200, height: 24))
@@ -482,6 +531,18 @@ final class MXUITests: XCTestCase {
     }
 
     // MARK: - MXStatusBarView
+
+    func testReplacingStatusInvalidatesPreviousPaneAction() {
+        let bar = MXStatusBarView(frame: NSRect(x: 0, y: 0, width: 600, height: MXMetrics.statusBarHeight))
+        bar.statusText = "A"
+        bar.actionTitle = "重试发送"
+        bar.onAction = { XCTFail("不应执行旧窗格操作") }
+        drawOffscreen(bar)
+        bar.statusText = "B"
+        XCTAssertNil(bar.actionTitle)
+        XCTAssertNil(bar.onAction)
+        XCTAssertTrue(bar.actionRect.isEmpty)
+    }
 
     func testStatusBarActionIsClickableAndDoesNotOverlapTerminal() {
         let bar = MXStatusBarView(frame: NSRect(x: 0, y: 0, width: 600, height: MXMetrics.statusBarHeight))

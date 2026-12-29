@@ -37,9 +37,8 @@ public struct SessionStore: Equatable, Hashable {
 
     public func find(ident: String) -> String? {
         if sessions[ident] != nil { return ident }
-        return sessions.first { key, s in
-            key == ident || s.name == ident || s.displayAddr == ident
-        }?.key
+        let matches = sessions.lazy.filter { $0.value.name == ident || $0.value.displayAddr == ident }.prefix(2)
+        return matches.count == 1 ? matches.first?.key : nil
     }
 
     @discardableResult
@@ -162,6 +161,8 @@ public struct SessionStore: Equatable, Hashable {
             case "\\": out += "\\\\"
             case "\t": out += "\\t"
             case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\r\n": out += "\\r\\n"
             case ",": out += "\\c"
             case "=": out += "\\e"
             default: out.append(ch)
@@ -179,8 +180,10 @@ public struct SessionStore: Equatable, Hashable {
                 switch next {
                 case "t": out.append("\t")
                 case "n": out.append("\n")
+                case "r": out.append("\r")
                 case "c": out.append(",")
                 case "e": out.append("=")
+                case "-": out.append("-")
                 case "\\": out.append("\\")
                 default: out.append("\\"); out.append(next)
                 }
@@ -234,14 +237,15 @@ public struct SessionStore: Equatable, Hashable {
         var out = "# MacXterm sessions (research use, unofficial format)\n"
         out += "settings\tbash\tdark\t0\n"
         for s in list() {
+            // user/group 列以 "-" 表示 nil；真实值 "-" 转义为 "\-" 避免与哨兵混淆。
             let cols = [
                 Self.escape(s.path.key),
                 Self.escape(s.name),
                 s.kind.rawValue,
                 Self.escape(s.conn.host),
                 String(s.conn.port),
-                s.conn.user.map(Self.escape) ?? "-",
-                s.group.map(Self.escape) ?? "-",
+                s.conn.user.map { $0 == "-" ? "\\-" : Self.escape($0) } ?? "-",
+                s.group.map { $0 == "-" ? "\\-" : Self.escape($0) } ?? "-",
                 Self.encodeOptions(s.options),
                 s.lastUsed.map { String($0.timeIntervalSince1970) } ?? "-",
                 String(s.sortOrder)
@@ -264,10 +268,10 @@ public struct SessionStore: Equatable, Hashable {
         }
         var store = SessionStore()
         var warnings: [ParseWarning] = []
-        let lines = raw.split(separator: "\n", omittingEmptySubsequences: false)
+        let lines = raw.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" }
         for (idx, rawLine) in lines.enumerated() {
             let lineNo = idx + 1
-            let line = rawLine.trimmingCharacters(in: .newlines)
+            let line = rawLine
             if line.isEmpty { continue }
             let cols = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
             guard cols.count >= 6 else {
@@ -297,7 +301,9 @@ public struct SessionStore: Equatable, Hashable {
             let s = Session(path: path, name: name, kind: kind,
                             conn: ConnectionParams(host: unescape(cols[3]), port: port, user: user),
                             group: group, options: options, lastUsed: lastUsed, sortOrder: sortOrder)
-            store.add(s)
+            if store.add(s) {
+                warnings.append(ParseWarning(lineNo: lineNo, message: "会话路径重复：\(path.key)"))
+            }
         }
         return .success((store, warnings))
     }

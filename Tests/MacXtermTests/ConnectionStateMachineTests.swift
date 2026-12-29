@@ -162,6 +162,27 @@ func waitUntil(timeout: TimeInterval = 3, _ condition: @escaping () -> Bool) asy
 }
 
 final class ConnectionManagerTests: XCTestCase {
+    func testLossBeforeAttemptReturnsRetriesWithoutPublishingDeadConnection() async {
+        let attempts = Recorder<Int>()
+        let states = Recorder<ConnectionState>()
+        let release = Recorder<Bool>()
+        let manager = ConnectionManager(policy: ConnectionRetryPolicy(), maxAttempts: 2, connect: {
+            attempts.append(1)
+            _ = await waitUntil { !release.snapshot().isEmpty }
+        }, sleep: { _ in })
+        manager.onStateChange { states.append($0) }
+        manager.start()
+        defer { manager.stop() }
+        let started = await waitUntil { attempts.snapshot().count == 1 }
+        XCTAssertTrue(started)
+        manager.connectionLost("early exit")
+        release.append(true)
+        let recovered = await waitUntil { states.snapshot().last == .connected }
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(attempts.snapshot().count, 2)
+        XCTAssertEqual(states.snapshot().filter { $0 == .connected }.count, 1)
+    }
+
     func testRetriesWithExponentialBackoffThenConnects() async {
         let attempts = Recorder<Int>()
         let sleeps = Recorder<TimeInterval>()

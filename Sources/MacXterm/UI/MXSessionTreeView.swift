@@ -29,31 +29,27 @@ public final class MXSessionTreeView: NSView {
 
     public func reload(sessions: [Session], filter: String = "") {
         self.filter = filter.lowercased()
-        var rootMap: [String: Node] = [:]
-        var order: [String] = []
+        var folders: [String: Node] = [:]
+        roots.removeAll()
         for session in sessions {
             let segments = session.path.segments
             guard !segments.isEmpty else { continue }
             var prefix = ""
-            var parentKey = ""
+            var parent: Node?
             for (index, segment) in segments.enumerated() {
                 let isLeaf = index == segments.count - 1
                 prefix = prefix.isEmpty ? segment : prefix + "\\" + segment
-                if rootMap[prefix] == nil {
-                    let node = Node(title: segment,
-                                    path: isLeaf ? session.path : nil,
-                                    session: isLeaf ? session : nil)
-                    rootMap[prefix] = node
-                    order.append(prefix)
-                    if !parentKey.isEmpty { rootMap[parentKey]?.children.append(node) }
+                if !isLeaf, let folder = folders[prefix] {
+                    parent = folder
+                    continue
                 }
-                parentKey = prefix
+                let node = Node(title: segment, path: isLeaf ? session.path : nil,
+                                session: isLeaf ? session : nil)
+                if let parent { parent.children.append(node) } else { roots.append(node) }
+                if !isLeaf { folders[prefix] = node }
+                parent = node
             }
         }
-        roots = order.compactMap { key in
-            let segments = key.split(separator: "\\")
-            return segments.count == 1 ? rootMap[key] : nil
-        }.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         roots = roots.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         rebuildRows()
         needsDisplay = true
@@ -75,8 +71,10 @@ public final class MXSessionTreeView: NSView {
             }
         }
         walk(roots, level: 0)
-        frame.size.height = max(CGFloat(flatRows.count) * MXMetrics.treeRowHeight, bounds.height)
+        frame.size.height = max(rowsHeight, enclosingScrollView?.contentSize.height ?? 0)
     }
+
+    var rowsHeight: CGFloat { CGFloat(flatRows.count) * MXMetrics.treeRowHeight }
 
     public override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
@@ -90,7 +88,7 @@ public final class MXSessionTreeView: NSView {
             needsDisplay = true
             return
         }
-        selectedKey = entry.node.path?.key ?? entry.node.title
+        selectedKey = entry.node.path?.key
         if let session = entry.node.session { onSelectSession?(session) }
         needsDisplay = true
     }
@@ -111,8 +109,8 @@ public final class MXSessionTreeView: NSView {
         for (index, entry) in flatRows.enumerated() {
             let y = CGFloat(index) * rowHeight
             let row = NSRect(x: 0, y: y, width: bounds.width, height: rowHeight)
-            let key = entry.node.path?.key ?? entry.node.title
-            if key == selectedKey {
+            let selected = selectedKey != nil && entry.node.path?.key == selectedKey
+            if selected {
                 p.selectionFill.setFill()
                 row.fill()
                 p.selectionBorder.setStroke()
@@ -130,7 +128,7 @@ public final class MXSessionTreeView: NSView {
                     .font: MXTheme.font(size: 10), .foregroundColor: p.treeText
                 ])
             }
-            let textColor = key == selectedKey ? p.titleText : p.treeText
+            let textColor = selected ? p.titleText : p.treeText
             (entry.node.title as NSString).draw(at: NSPoint(x: x + 30, y: y + 5), withAttributes: [
                 .font: MXTheme.font(size: 11), .foregroundColor: textColor
             ])

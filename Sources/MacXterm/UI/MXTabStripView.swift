@@ -16,6 +16,7 @@ public final class MXTabStripView: NSView {
     private let quickField = NSTextField()
     private let homeButton = NSButton()
     private let plusButton = NSButton()
+    private let overflow = NSPopUpButton(frame: .zero, pullsDown: true)
     private var tabs: [TabItem] = []
     private var activeID: UUID?
     private var tabButtons: [NSButton] = []
@@ -66,6 +67,16 @@ public final class MXTabStripView: NSView {
         plusButton.action = #selector(newTerminal)
         plusButton.frame = NSRect(x: 306, y: 1, width: 34, height: 23)
         addSubview(plusButton)
+        overflow.isHidden = true
+        overflow.isBordered = false
+        overflow.toolTip = "其他标签"
+        addSubview(overflow)
+    }
+
+    public override func setFrameSize(_ newSize: NSSize) {
+        let changed = newSize.width != frame.width
+        super.setFrameSize(newSize)
+        if changed { render(tabs: tabs, activeID: activeID) }
     }
 
     public func render(tabs: [TabItem], activeID: UUID?) {
@@ -82,7 +93,8 @@ public final class MXTabStripView: NSView {
         let count = max(1, tabs.count)
         var width = min(tabWidth, floor((available - CGFloat(count - 1) * gap) / CGFloat(count)))
         let minTabWidth: CGFloat = 96
-        let visibleCount = width >= minTabWidth ? tabs.count : max(1, Int((available + gap) / (minTabWidth + gap)))
+        let overflowWidth: CGFloat = 42
+        let visibleCount = width >= minTabWidth ? tabs.count : max(1, Int((available - overflowWidth + gap) / (minTabWidth + gap)))
         if width < minTabWidth { width = minTabWidth }
         var visibleIndices = Array(0..<min(visibleCount, tabs.count))
         if let activeIndex = tabs.firstIndex(where: { $0.id == activeID }),
@@ -126,6 +138,19 @@ public final class MXTabStripView: NSView {
         }
         // 加号始终留在窗口内，窄窗口时标签收缩，不会把 × 挤出可视区域。
         plusButton.frame = NSRect(x: min(max(x + gap, startX), bounds.width - plusWidth - 6), y: 1, width: plusWidth, height: 23)
+        overflow.removeAllItems()
+        overflow.isHidden = visibleIndices.count == tabs.count
+        if !overflow.isHidden {
+            overflow.frame = NSRect(x: bounds.width - overflowWidth, y: 1, width: overflowWidth, height: 22)
+            overflow.addItem(withTitle: "…")
+            let visible = Set(visibleIndices)
+            for (index, tab) in tabs.enumerated() where !visible.contains(index) {
+                let item = NSMenuItem(title: "\(index + 1). \(tab.title)", action: #selector(selectHidden(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = tab.id
+                overflow.menu?.addItem(item)
+            }
+        }
         needsDisplay = true
     }
 
@@ -186,6 +211,9 @@ public final class MXTabStripView: NSView {
     public func focusQuickField() { window?.makeFirstResponder(quickField) }
 
     @objc private func showHome() { onShowHome?() }
+    @objc private func selectHidden(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? UUID { onSelectTab?(id) }
+    }
     @objc private func newTerminal() { onNewTerminal?() }
     @objc private func quickConnect() {
         let value = quickField.stringValue.trimmingCharacters(in: .whitespaces)

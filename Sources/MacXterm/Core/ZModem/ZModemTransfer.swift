@@ -202,25 +202,38 @@ final class ZModemTransfer {
 
     /// Call once after draining output. Only publish complete files after a successful exit.
     func finish() throws -> [URL] {
+        defer { try? FileManager.default.removeItem(at: staging) }
         try input.fileHandleForWriting.close()
         let wasCancelled = stateLock.withLock { cancellationRequested }
         waitForTermination(timeout: wasCancelled ? 2 : 30)
-        defer { try? FileManager.default.removeItem(at: staging) }
         guard process.terminationReason == .exit, process.terminationStatus == 0 else {
             throw ZModemError.transferFailed(process.terminationStatus)
         }
         guard let destination else { return [] }
+        guard !stateLock.withLock({ cancellationRequested }) else { throw CancellationError() }
         let files = try FileManager.default.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)
-        return try files.map { file in
+        return try Self.publish(files, to: destination)
+    }
+
+    static func publish(_ files: [URL], to destination: URL) throws -> [URL] {
+        let targets = try files.map { file in
             try Self.validate(file, type: .typeRegular)
             guard !file.lastPathComponent.hasPrefix(".") else { throw ZModemError.invalidPath(file) }
             let target = destination.appendingPathComponent(file.lastPathComponent)
-            // link is atomic and never replaces an existing file or symlink.
-            guard chmod(file.path, 0o600) == 0, link(file.path, target.path) == 0 else {
+            var info = stat()
+            guard lstat(target.path, &info) != 0 else { throw POSIXError(.EEXIST) }
+            guard errno == ENOENT, chmod(file.path, 0o600) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
             return target
         }
+        for (file, target) in zip(files, targets) {
+            // link is atomic and never replaces an existing file or symlink.
+            guard link(file.path, target.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+        return targets
     }
 
     deinit {

@@ -218,15 +218,18 @@ public final class MXTerminalView: NSView {
         // 发送方向的展示文件由授权记录提供（真实发送时已消费授权）；旧的静态注入仅用于测试。
         let sendFile = direction == .send ? zModemConfiguration.pendingSendFile() : nil
         let sendAuthorization = direction == .send ? zModemSendAuthorization?() : nil
-        let displayFile = sendFile ?? sendAuthorization?.file ?? (direction == .send ? zModemSendCandidate?() : nil)
+        // 候选文件与目标在主线程快照；后台队列的回调只捕获这些局部常量，不再经 self 读取视图可变字段。
+        let sendCandidate = direction == .send ? zModemSendCandidate?() : nil
+        let displayFile = sendFile ?? sendAuthorization?.file ?? sendCandidate
         zModemSourceFile = displayFile
         let destination = sendAuthorization?.destination ?? zModemDestination()
+        let sendAuthorizationProvider = zModemSendAuthorization
         var configuration = zModemConfiguration
         configuration.paneID = zModemPaneID
-        configuration.destination = zModemDestination
-        configuration.sendCandidate = zModemSendCandidate
-        configuration.sendAuthorization = { [weak self] in
-            guard let current = self?.zModemSendAuthorization?(), current.file == displayFile else { return nil }
+        configuration.destination = { destination }
+        configuration.sendCandidate = { sendCandidate }
+        configuration.sendAuthorization = {
+            guard let current = sendAuthorizationProvider?(), current.file == displayFile else { return nil }
             return current
         }
         configuration.commitSendAuthorization = zModemCommitSendAuthorization
@@ -571,10 +574,9 @@ public final class MXTerminalView: NSView {
                     col += width
                     continue
                 }
-                let fg = color(for: cell.fgColor, fallbackIndex: cell.fg)
-                let bg = color(for: cell.bgColor, fallbackIndex: cell.bg)
+                let (fg, bg) = resolvedColors(for: cell)
                 let isSelected = selectedCols?.contains(col) ?? false
-                if !isSelected && (cell.bgColor != .default || cell.bg != 16) {
+                if !isSelected && (cell.reverse || cell.bgColor != .default || cell.bg != 16) {
                     bg.setFill()
                     NSRect(x: x, y: y, width: cellPixelWidth + 0.5, height: rowHeight).fill()
                 }
@@ -633,6 +635,14 @@ public final class MXTerminalView: NSView {
             if x + width < dirtyRect.minX || x > dirtyRect.maxX { continue }
             NSRect(x: x, y: y, width: width, height: rowHeight).fill()
         }
+    }
+
+    /// SGR 7 反显：渲染时交换前景/背景；Cell 保留原始颜色与 reverse 标志。
+    func resolvedColors(for cell: TermScreen.Cell) -> (fg: NSColor, bg: NSColor) {
+        let fg = color(for: cell.fgColor, fallbackIndex: cell.fg)
+        let bg = cell.bgColor == .default && cell.bg == 16
+            ? MXTheme.palette.terminal : color(for: cell.bgColor, fallbackIndex: cell.bg)
+        return cell.reverse ? (fg: bg, bg: fg) : (fg: fg, bg: bg)
     }
 
     private func color(for value: TermColor, fallbackIndex: UInt8) -> NSColor {

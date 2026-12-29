@@ -340,7 +340,7 @@ public final class MXSSHReconnectController: @unchecked Sendable {
                 // 已认证后的退出（含退出码 0）沿用现有语义：通知 onExit 后经 connectionLost 进入自动重连。
                 guard shell?.isAuthenticated == true else { return }
                 let reason = shell?.exitError?.localizedDescription ?? "SSH 会话已退出"
-                self.handleSystemDisconnect(reason, gen: gen)
+                self.handleDisconnect(reason, gen: gen)
             }
         }
         setSystemSession(shell)
@@ -371,8 +371,6 @@ public final class MXSSHReconnectController: @unchecked Sendable {
             closeCurrent()
             throw error
         }
-        // 认证成功但进程可能立刻退出并已 claimDisconnect：仍返回成功让 ConnectionManager 记为 connected，
-        // 再由 handleSystemDisconnect 的等待循环转入 connectionLost。
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isCurrent(gen) else { return }
             self.onConnected?()
@@ -424,26 +422,6 @@ public final class MXSSHReconnectController: @unchecked Sendable {
         return approved
     }
 
-    /// 系统 ssh 退出后的重连：先等待本次 performAttempt 被 ConnectionManager 记为 connected，再通知 connectionLost。
-    private func handleSystemDisconnect(_ reason: String, gen: UInt64) {
-        guard claimDisconnect(gen) else { return }
-        Task.detached { [weak self] in
-            guard let self else { return }
-            for _ in 0..<200 {
-                guard self.isLive(gen) else { return }
-                if self.manager.state == .connected { break }
-                if case .connecting = self.manager.state {
-                    try? await Task.sleep(nanoseconds: 10_000_000)
-                    continue
-                }
-                break
-            }
-            guard self.isLive(gen) else { return }
-            self.closeCurrent()
-            self.manager.connectionLost(reason)
-        }
-    }
-
     private func hostKeyPolicy(gen: UInt64) -> HostKeyPolicy {
         .custom { [weak self] key in
             guard let self else { return false }
@@ -489,15 +467,13 @@ public final class MXSSHReconnectController: @unchecked Sendable {
 
     private func handleDisconnect(_ reason: String, gen: UInt64) {
         guard claimDisconnect(gen) else { return }
-        Task.detached { [weak self] in
-            guard let self, self.isLive(gen) else { return }
-            self.closeCurrent()
-            self.manager.connectionLost(reason)
-        }
+        manager.connectionLost(reason)
+        Task.detached { [weak self] in self?.closeCurrent(ifGeneration: gen) }
     }
 
-    private func closeCurrent() {
+    private func closeCurrent(ifGeneration expected: UInt64? = nil) {
         lock.lock()
+        if let expected, generation != expected { lock.unlock(); return }
         shellStarted = false
         let oldSession = session
         let oldConnection = connection

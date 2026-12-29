@@ -2,6 +2,23 @@ import XCTest
 @testable import MacXterm
 
 final class ZModemTests: XCTestCase {
+    func testExistingLaterFilePreventsPartialBatchPublication() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let staging = root.appendingPathComponent("incoming")
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let files = ["a", "b"].map { staging.appendingPathComponent($0) }
+        for file in files { try Data([1]).write(to: file) }
+        let conflict = root.appendingPathComponent("b")
+        try Data([2]).write(to: conflict)
+        XCTAssertThrowsError(try ZModemTransfer.publish(files, to: root))
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("a").path))
+        XCTAssertEqual(try Data(contentsOf: conflict), Data([2]))
+        try fm.removeItem(at: conflict)
+        XCTAssertEqual(try ZModemTransfer.publish(files, to: root).count, 2)
+    }
+
     func testRejectsWrongTypesAndSymlinksBeforeLaunching() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

@@ -2,7 +2,11 @@ import AppKit
 
 public final class MXStatusBarView: NSView {
     public var statusText: String = "就绪" {
-        didSet { needsDisplay = true }
+        didSet {
+            actionTitle = nil
+            onAction = nil
+            needsDisplay = true
+        }
     }
     public var detailText: String = "" {
         didSet { needsDisplay = true }

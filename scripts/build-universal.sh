@@ -19,21 +19,31 @@ if [ -z "$FREERDP_PREFIX" ] || [ ! -d "$FREERDP_PREFIX" ]; then
 fi
 
 # 先确认 FreeRDP 本身包含两种架构；本机 Homebrew 只提供 arm64_tahoe bottle，需另行构建/取得 x86_64 或 Universal 依赖。
+# 候选名与顺序必须同 bundle-app.py 的 NAMES 一致，否则这里校验的二进制可能不是最终打包的那个。
 FREERDP_BIN=""
-for candidate in "$FREERDP_PREFIX/bin/sdl-freerdp" "$FREERDP_PREFIX/opt/freerdp/bin/sdl-freerdp"; do
-  if [ -x "$candidate" ]; then FREERDP_BIN="$candidate"; break; fi
+for bin_dir in "$FREERDP_PREFIX/bin" "$FREERDP_PREFIX/opt/freerdp/bin"; do
+  for name in sdl-freerdp3 sdl-freerdp xfreerdp3 xfreerdp; do
+    candidate="$bin_dir/$name"
+    if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+      FREERDP_BIN="$candidate"
+      break
+    fi
+  done
+  if [ -n "$FREERDP_BIN" ]; then
+    break
+  fi
 done
 if [ -z "$FREERDP_BIN" ]; then
-  echo "找不到 sdl-freerdp：$FREERDP_PREFIX" >&2
+  echo "找不到 FreeRDP 客户端（sdl-freerdp3/sdl-freerdp/xfreerdp3/xfreerdp）：$FREERDP_PREFIX" >&2
   exit 2
 fi
 FREERDP_ARCHS="$(lipo -archs "$FREERDP_BIN" 2>/dev/null || true)"
-case "$FREERDP_ARCHS" in
-  *arm64*) ;;
+case " $FREERDP_ARCHS " in
+  *" arm64 "*) ;;
   *) echo "FreeRDP 缺少 arm64：${FREERDP_ARCHS}" >&2; exit 2 ;;
 esac
-case "$FREERDP_ARCHS" in
-  *x86_64*) ;;
+case " $FREERDP_ARCHS " in
+  *" x86_64 "*) ;;
   *) echo "FreeRDP 缺少 x86_64（当前：${FREERDP_ARCHS}）；请使用同时含 arm64/x86_64 的 FreeRDP 构建（例如在 Intel Mac/交叉编译环境中构建 FreeRDP 3.35.0 及依赖）" >&2; exit 2 ;;
 esac
 

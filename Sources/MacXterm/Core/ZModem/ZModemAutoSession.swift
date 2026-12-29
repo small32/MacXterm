@@ -630,14 +630,12 @@ final class ZModemAutoSession: @unchecked Sendable {
         condition.lock()
         while !readerDone {
             let timeout: TimeInterval = cancelled ? 2.0 : 5.0
-            if condition.wait(until: Date(timeIntervalSinceNow: timeout)) { continue }
-                attempts += 1
-                condition.unlock()
-                condition.lock()
-                let target = takeEngineCancelLocked(engine)
-                condition.unlock()
-                target?.cancel()
-                condition.lock()
+            if condition.wait(until: Date(timeIntervalSinceNow: timeout)) || readerDone { continue }
+            attempts += 1
+            let target = takeEngineCancelLocked(engine)
+            condition.unlock()
+            target?.cancel()
+            condition.lock()
             if attempts >= 3, !readerDone { break }
         }
         condition.unlock()

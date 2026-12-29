@@ -140,6 +140,7 @@ public final class ConnectionManager: @unchecked Sendable {
     private var worker: Task<Void, Never>?
     private var stateObserver: ((ConnectionState) -> Void)?
     private var generation: UInt64 = 0
+    private var lossDuringAttempt: String?
 
     public init(policy: ConnectionRetryPolicy = ConnectionRetryPolicy(),
                 maxAttempts: Int = 5,
@@ -196,6 +197,7 @@ public final class ConnectionManager: @unchecked Sendable {
 
     private func spawnLocked(initialWait: Bool) {
         generation &+= 1
+        lossDuringAttempt = nil
         let gen = generation
         worker = Task.detached { [weak self] in
             await self?.runLoop(generation: gen, initialWait: initialWait)
@@ -228,6 +230,12 @@ public final class ConnectionManager: @unchecked Sendable {
     /// 已连接的链路断开：通知状态机进入重连，并（若当前无执行循环）启动。
     public func connectionLost(_ error: String) {
         lock.lock()
+        if case .connecting = machine.state {
+            // 传输端可能先于 connect() 返回报告退出，必须与成功落账共用同一把锁。
+            lossDuringAttempt = error
+            lock.unlock()
+            return
+        }
         guard machine.state == .connected else { lock.unlock(); return }
         let change = applyLocked { $0.connectionLost(error) }
         if worker == nil { spawnLocked(initialWait: true) }
@@ -283,6 +291,12 @@ public final class ConnectionManager: @unchecked Sendable {
     private func markConnected(_ gen: UInt64) -> (ConnectionState, ConnectionState, ((ConnectionState) -> Void)?)? {
         lock.lock(); defer { lock.unlock() }
         guard generation == gen else { return nil }
+        if let loss = lossDuringAttempt {
+            lossDuringAttempt = nil
+            let change = applyLocked { $0.didFail(loss) }
+            if case .failed = machine.state { worker = nil }
+            return change
+        }
         let r = applyLocked { $0.didConnect() }
         if case .connected = machine.state { worker = nil }
         return r
@@ -292,6 +306,7 @@ public final class ConnectionManager: @unchecked Sendable {
     private func markFailed(_ gen: UInt64, _ error: Error) -> (ConnectionState, (ConnectionState, ConnectionState, ((ConnectionState) -> Void)?)?) {
         lock.lock(); defer { lock.unlock() }
         guard generation == gen else { return (.disconnected, nil) }
+        lossDuringAttempt = nil
         let r = applyLocked { $0.didFail("\(error)") }
         let st = machine.state
         if case .failed = st { worker = nil }
@@ -314,6 +329,7 @@ public final class ConnectionManager: @unchecked Sendable {
                 try await connect()
                 guard let change = markConnected(gen) else { return }
                 Self.notify(change)
+                if case .reconnecting = change.1 { continue }
                 return
             } catch {
                 let (state, changeOpt) = markFailed(gen, error)
