@@ -78,6 +78,8 @@ public final class MXSessionTreeView: NSView {
 
     public override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        // flipped 视图里首行上方的负 y 会被 Int() 截断成第 0 行，误选首行。
+        guard point.y >= 0 else { return }
         let row = Int(point.y / MXMetrics.treeRowHeight)
         guard flatRows.indices.contains(row) else { return }
         let entry = flatRows[row]
@@ -95,6 +97,7 @@ public final class MXSessionTreeView: NSView {
 
     public override func mouseUp(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        guard point.y >= 0 else { return }
         let row = Int(point.y / MXMetrics.treeRowHeight)
         guard flatRows.indices.contains(row), event.clickCount == 2,
               let session = flatRows[row].node.session else { return }

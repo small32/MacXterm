@@ -784,8 +784,12 @@ extension MXMainWindowController {
 
     @objc func retryRecentTransfer(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? UUID,
-              let record = MXTransferHistory.shared.record(id: id),
-              record.canRetrySend, let paneID = record.paneID, let file = record.files.first else { return }
+              let record = MXTransferHistory.shared.record(id: id) else { return }
+        if record.canRetrySftp {
+            sftpPanel.retryTransfer(record)
+            return
+        }
+        guard record.canRetrySend, let paneID = record.paneID, let file = record.files.first else { return }
         retryZModemSend(on: paneID, file: file, destination: record.destination)
     }
 

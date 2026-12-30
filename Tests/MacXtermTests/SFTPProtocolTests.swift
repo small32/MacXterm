@@ -315,17 +315,72 @@ final class SftpResumePrefixTests: XCTestCase {
 }
 
 
-final class SftpPinnedHostKeyDisplayTests: XCTestCase {
+final class SftpPinnedHostKeyHopTests: XCTestCase {
+    private func key(_ fingerprint: String) -> HostKeyLine {
+        HostKeyLine(keyType: "ssh-ed25519", base64: "AAAA", blob: Data(fingerprint.utf8), fingerprint: fingerprint)
+    }
+
+    private func hop(_ role: SystemSSHSupport.SystemSSHHostKeyHopRole, host: String, port: UInt16 = 22,
+                     user: String? = nil, fingerprints: [String]) -> SystemSSHSupport.SystemSSHHostKeyConfirmationHop {
+        SystemSSHSupport.SystemSSHHostKeyConfirmationHop(role: role, order: 1, alias: nil,
+                                                         host: host, port: port, user: user,
+                                                         keys: fingerprints.map(key))
+    }
+
     func testPinnedPolicyWithoutInteractiveCallbackAcceptsOnlyMatchingFingerprints() {
         let client = RemoteSftpClient(config: SftpConfig(host: "10.0.0.1", user: "user"))
         client.hostKeyConfirmation = nil
+        client.hostKeyJumpConfirmation = nil
         client.hostKeyPolicy = .pinned(fingerprints: ["SHA256:MATCH"])
-        let display = "10.0.0.1 ssh-ed25519 SHA256:MATCH\n10.0.0.1:2222 ssh-ed25519 SHA256:MATCH"
-        XCTAssertTrue(client.confirmSystemHostKeyDisplay(display))
-        XCTAssertFalse(client.confirmSystemHostKeyDisplay("10.0.0.1 ssh-ed25519 SHA256:OTHER"))
+        XCTAssertTrue(client.confirmSystemHostKeyHop(hop(.finalTarget, host: "10.0.0.1", fingerprints: ["SHA256:MATCH"])))
+        XCTAssertFalse(client.confirmSystemHostKeyHop(hop(.finalTarget, host: "10.0.0.1", fingerprints: ["SHA256:OTHER"])))
         client.hostKeyPolicy = .acceptAny
-        XCTAssertTrue(client.confirmSystemHostKeyDisplay("10.0.0.1 ssh-ed25519 SHA256:OTHER"))
+        XCTAssertTrue(client.confirmSystemHostKeyHop(hop(.finalTarget, host: "10.0.0.1", fingerprints: ["SHA256:OTHER"])))
         client.hostKeyPolicy = .custom { _ in true }
-        XCTAssertFalse(client.confirmSystemHostKeyDisplay(display))
+        XCTAssertFalse(client.confirmSystemHostKeyHop(hop(.finalTarget, host: "10.0.0.1", fingerprints: ["SHA256:MATCH"])))
+        // 空密钥的跳没有可确认内容，必须拒绝。
+        XCTAssertFalse(client.confirmSystemHostKeyHop(hop(.finalTarget, host: "10.0.0.1", fingerprints: [])))
+    }
+
+    func testFinalTargetUsesFingerprintCallbackAndJumpUsesHopIdentity() {
+        let client = RemoteSftpClient(config: SftpConfig(host: "10.0.0.1", user: "user"))
+        client.hostKeyPolicy = .custom { _ in false }
+        var seen: [String] = []
+        client.hostKeyConfirmation = { fingerprint in
+            seen.append(fingerprint)
+            return true
+        }
+        var jumpSeen: [String] = []
+        client.hostKeyJumpConfirmation = { jump in
+            jumpSeen.append("\(jump.user ?? "-")@\(jump.host):\(jump.port)")
+            return true
+        }
+        XCTAssertTrue(client.confirmSystemHostKeyHop(hop(.finalTarget, host: "10.0.0.1", fingerprints: ["SHA256:FINAL"])))
+        XCTAssertEqual(seen, ["SHA256:FINAL"], "最终目标仍走单指纹契约")
+        XCTAssertTrue(client.confirmSystemHostKeyHop(hop(.jump, host: "10.0.0.2", port: 2222, user: "ops",
+                                                         fingerprints: ["SHA256:JUMP"])))
+        XCTAssertEqual(jumpSeen, ["ops@10.0.0.2:2222"], "跳板确认携带真实身份")
+    }
+
+    func testJumpWithoutCallbackFallsBackToPolicyAndRejectionStopsHop() {
+        let client = RemoteSftpClient(config: SftpConfig(host: "10.0.0.1", user: "user"))
+        client.hostKeyConfirmation = nil
+        client.hostKeyJumpConfirmation = nil
+        client.hostKeyPolicy = .pinned(fingerprints: ["SHA256:MATCH"])
+        XCTAssertTrue(client.confirmSystemHostKeyHop(hop(.jump, host: "10.0.0.2", fingerprints: ["SHA256:MATCH"])))
+        XCTAssertFalse(client.confirmSystemHostKeyHop(hop(.jump, host: "10.0.0.2", fingerprints: ["SHA256:OTHER"])))
+    }
+}
+
+final class SftpConnectionIdentityTests: XCTestCase {
+    func testConnectionIDIsPerConnectionAndClearedOnDisconnect() {
+        let client = RemoteSftpClient(config: SftpConfig(host: "alpha", user: "one"), connectedTransport: TransferPeer())
+        XCTAssertTrue(client.isConnected)
+        let first = client.connectionID
+        XCTAssertNotNil(first)
+        client.disconnect()
+        XCTAssertNil(client.connectionID)
+        let reopened = RemoteSftpClient(config: SftpConfig(host: "alpha", user: "one"), connectedTransport: TransferPeer())
+        XCTAssertNotEqual(first, reopened.connectionID, "每次连接必须生成新的会话标识")
     }
 }

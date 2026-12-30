@@ -22,8 +22,14 @@ final class RDPClientTests: XCTestCase {
     func testCertificatePolicyArgumentVariant() throws {
         let strict = try RDPClient.arguments(for: desktop(), certificate: .deny)
         XCTAssertEqual(strict, ["/v:10.0.0.1:3389", "/u:user", "/sec:nla", "/cert:deny", "/from-stdin:force"])
-        let skipped = try RDPClient.arguments(for: desktop(), certificate: .ignore)
-        XCTAssertEqual(skipped, ["/v:10.0.0.1:3389", "/u:user", "/sec:nla", "/cert:ignore", "/from-stdin:force"])
+        // 用户接受的例外：deny 打底并绑定指纹（单个组合参数，无冒号小写 hex），不再使用 /cert:ignore。
+        let hex = (0..<32).map { String(format: "%02x", $0) }.joined()
+        let bound = try RDPClient.arguments(for: desktop(), certificate: .fingerprint(hex))
+        XCTAssertEqual(bound, ["/v:10.0.0.1:3389", "/u:user", "/sec:nla",
+                               "/cert:deny,fingerprint:sha256:\(hex)", "/from-stdin:force"])
+        // 冒号分隔、大写形式归一为同一参数。
+        let colonized = (0..<32).map { String(format: "%02X", $0) }.joined(separator: ":")
+        XCTAssertEqual(try RDPClient.arguments(for: desktop(), certificate: .fingerprint(colonized)), bound)
     }
 
     func testRejectBeforeAskingForPassword() throws {

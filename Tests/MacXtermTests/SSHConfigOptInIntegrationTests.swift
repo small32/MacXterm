@@ -148,6 +148,7 @@ final class SSHConfigOptInIntegrationTests: XCTestCase {
             HostName 127.0.0.1
             Port \(jumpPort)
             User \(NSUserName())
+            IdentityFile \(path("id_ed25519"))
 
         Host final.test
             HostName 127.0.0.1
@@ -183,14 +184,15 @@ final class SSHConfigOptInIntegrationTests: XCTestCase {
         XCTAssertEqual(optIn.0.knownHostsTargets.count, 2)
         XCTAssertEqual(optIn.1.path, fixture.configPath)
 
-        var confirmationDisplay = ""
+        var confirmationDisplays: [String] = []
         let material = try await SystemSSHSupport.prepareHostKeys(config: cfg) { display in
-            confirmationDisplay = display
+            confirmationDisplays.append(display)
             return true
         }
         defer { SystemSSHSupport.cleanupHostKeyMaterial(material) }
-        XCTAssertTrue(confirmationDisplay.contains("127.0.0.1:\(fixture.finalPort)"))
-        XCTAssertTrue(confirmationDisplay.contains("127.0.0.1:\(fixture.jumpPort)"))
+        XCTAssertEqual(confirmationDisplays.count, 2, "逐跳确认：跳板机与最终目标各一次")
+        XCTAssertTrue(confirmationDisplays.contains { $0.contains("127.0.0.1:\(fixture.finalPort)") })
+        XCTAssertTrue(confirmationDisplays.contains { $0.contains("127.0.0.1:\(fixture.jumpPort)") })
         XCTAssertEqual(material.entries.count, 2)
         let tempConfig = try XCTUnwrap(material.tempConfigURL)
         let tempConfigPath = tempConfig.path
@@ -274,20 +276,28 @@ final class SSHConfigOptInIntegrationTests: XCTestCase {
 
         let cfg = SSHConfig(host: "final.test", port: 22, user: "fallback",
                             authMethod: .privateKey(path: fixture.keyPath, passphrase: nil))
-        var received: SystemSSHSupport.SystemSSHHostKeyConfirmation?
-        let material = try await SystemSSHSupport.prepareGroupedHostKeys(config: cfg) { confirmation in
-            received = confirmation
+        var receivedHops: [SystemSSHSupport.SystemSSHHostKeyConfirmationHop] = []
+        let material = try await SystemSSHSupport.prepareGroupedHostKeys(config: cfg) { hop in
+            receivedHops.append(hop)
             return true
         }
         defer { SystemSSHSupport.cleanupHostKeyMaterial(material) }
-        let confirmation = try XCTUnwrap(received)
+        // 逐跳确认：跳板在前、最终目标最后，每跳含身份用户与真实地址。
+        XCTAssertEqual(receivedHops.count, 2)
+        XCTAssertEqual(receivedHops[0].role, .jump)
+        XCTAssertEqual(receivedHops[0].alias, "bastion")
+        XCTAssertEqual(receivedHops[0].port, fixture.jumpPort)
+        XCTAssertEqual(receivedHops[0].user, NSUserName())
+        XCTAssertTrue(receivedHops[0].displayText.contains("\(NSUserName())@127.0.0.1:\(fixture.jumpPort)"))
+        XCTAssertEqual(receivedHops[1].role, .finalTarget)
+        XCTAssertEqual(receivedHops[1].port, fixture.finalPort)
+        // material.confirmation 保留全链结构化记录（跳板机/最终目标分组）。
+        let confirmation = try XCTUnwrap(material.confirmation)
         XCTAssertEqual(confirmation.jumpHops.count, 1)
         XCTAssertEqual(confirmation.jumpHops[0].alias, "bastion")
-        XCTAssertEqual(confirmation.jumpHops[0].port, fixture.jumpPort)
         XCTAssertEqual(confirmation.finalHop?.port, fixture.finalPort)
         XCTAssertTrue(confirmation.displayText.contains("跳板机（1 跳）:"))
         XCTAssertTrue(confirmation.displayText.contains("最终目标:"))
-        XCTAssertEqual(material.confirmation, confirmation)
         XCTAssertEqual(SSHConfigOptInState.shared.current, .appliedToSystemSSH(configPath: fixture.configPath))
     }
 }

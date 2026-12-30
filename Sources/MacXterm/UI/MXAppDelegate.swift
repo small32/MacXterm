@@ -10,8 +10,7 @@ public final class MXAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegat
         windowController = controller
         controller.showWindow(nil)
         // The bundle .icns gives Finder a valid icon; use the full-bleed Artwork asset for the running Dock/About icon (no system surround).
-        if let iconURL = Bundle.module.url(forResource: "appicon", withExtension: "png", subdirectory: "Assets"),
-           let icon = NSImage(contentsOf: iconURL) {
+        if let icon = MXAssets.applicationIcon {
             NSApp.applicationIconImage = icon
         }
         NSApp.activate(ignoringOtherApps: true)
@@ -116,6 +115,13 @@ public final class MXAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegat
             }
             if record.canRetrySend {
                 let retry = NSMenuItem(title: "重试发送", action: #selector(MXMainWindowController.retryRecentTransfer(_:)), keyEquivalent: "")
+                retry.target = windowController
+                retry.representedObject = record.id
+                sub.addItem(retry)
+            }
+            if record.canRetrySftp {
+                let title = record.direction == .sftpUpload ? "重试上传" : "重试下载"
+                let retry = NSMenuItem(title: title, action: #selector(MXMainWindowController.retryRecentTransfer(_:)), keyEquivalent: "")
                 retry.target = windowController
                 retry.representedObject = record.id
                 sub.addItem(retry)

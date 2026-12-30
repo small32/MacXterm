@@ -4,6 +4,30 @@ import AppKit
 
 final class TermScreenRegressionTests: XCTestCase {
 
+    // MARK: - X10 鼠标坐标必须按原始字节编码
+
+    func testX10MouseEncodingUsesRawBytesForWideScreens() {
+        let screen = TermScreen(cols: 120, rows: 30)
+        screen.feed("\u{1B}[?1000h")
+        // 列/行 + 32 超过 127 时仍是有效 X10 坐标，必须输出原始字节而不是 UTF-8 双字节标量。
+        let data = screen.encodeMouseEventData(TermMouseEvent(kind: .press, button: .left, col: 100, row: 5))
+        XCTAssertEqual(data, Data([0x1B, 0x5B, 0x4D, 32, 133, 38]))
+        // 经典小坐标的字节帧与字符串 API 一致。
+        let legacy = screen.encodeMouseEventData(TermMouseEvent(kind: .press, button: .left, col: 2, row: 3))
+        XCTAssertEqual(legacy, Data([0x1B, 0x5B, 0x4D, 32, 35, 36]))
+        // 96–223 列均为有效位置（坐标先按屏幕宽度截断）；224 列起字节溢出，返回 nil。
+        let wide = TermScreen(cols: 240, rows: 30)
+        wide.feed("\u{1B}[?1000h")
+        XCTAssertNotNil(wide.encodeMouseEventData(TermMouseEvent(kind: .press, button: .left, col: 222, row: 0)))
+        XCTAssertEqual(wide.encodeMouseEventData(TermMouseEvent(kind: .press, button: .left, col: 222, row: 0)),
+                       Data([0x1B, 0x5B, 0x4D, 32, 255, 33]))
+        XCTAssertNil(wide.encodeMouseEventData(TermMouseEvent(kind: .press, button: .left, col: 223, row: 0)))
+        // SGR 模式是纯 ASCII 十进制文本，宽坐标不受字节限制。
+        screen.feed("\u{1B}[?1006h")
+        let sgr = screen.encodeMouseEventData(TermMouseEvent(kind: .press, button: .left, col: 119, row: 29))
+        XCTAssertEqual(sgr, Data("\u{1B}[<0;120;30M".utf8))
+    }
+
     // MARK: - SGR 38/48 扩展色不得吞掉后续参数
 
     func testSGR256ColorDoesNotSwallowFollowingParameters() {

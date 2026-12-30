@@ -475,6 +475,13 @@ public final class MXSFTPPanelView: NSView {
         let confirm = MXSSHReconnectController.defaultHostKeyConfirmation(host: trimmedHost)
         client.hostKeyPolicy = .custom { key in confirm(HostKeyFingerprint.sha256(of: key)) }
         client.hostKeyConfirmation = confirm
+        // 跳板机确认用 hop 结构里的真实地址与登录用户组标签，避免把跳板误标成最终目标。
+        client.hostKeyJumpConfirmation = { hop in
+            let identity = hop.user.map { $0.isEmpty ? "" : "\($0)@" } ?? ""
+            let address = hop.port == 22 ? hop.host : "\(hop.host):\(hop.port)"
+            let jumpConfirm = MXSSHReconnectController.defaultHostKeyConfirmation(host: "\(identity)\(address)")
+            return hop.keys.allSatisfy { jumpConfirm($0.fingerprint) }
+        }
         client.resetCancellation()
         let generation = sessionGeneration
         busy = true
@@ -563,6 +570,7 @@ public final class MXSFTPPanelView: NSView {
                               indeterminate: Bool,
                               refresh: Bool,
                               resultNote: (@Sendable () -> String?)? = nil,
+                              history: ((MXTransferRecord.Phase, Int64, Int64?) -> Void)? = nil,
                               action: @escaping (SftpClientProtocol, ((Int64, Int64) -> Void)?) async throws -> Void) async {
         guard !busy, !listing else {
             setStatus("请等待当前操作完成")
@@ -577,9 +585,11 @@ public final class MXSFTPPanelView: NSView {
         startProgress(indeterminate: indeterminate)
         setStatus("\(label)…")
         let generation = sessionGeneration
+        let tracker = SftpProgressTracker()
         let task = Task.detached {
             var lastTick = Date.distantPast
             let progress: ((Int64, Int64) -> Void)? = indeterminate ? nil : { done, total in
+                tracker.update(done, total)
                 let now = Date()
                 guard done >= total || now.timeIntervalSince(lastTick) >= 0.08 else { return }
                 lastTick = now
@@ -593,6 +603,8 @@ public final class MXSFTPPanelView: NSView {
         activeTask = task
         do {
             try await task.value
+            let snapshot = tracker.snapshot
+            history?(.completed, snapshot.done, snapshot.total)
             await MainActor.run {
                 guard self.sessionGeneration == generation else { return }
                 self.finishBusy()
@@ -600,6 +612,8 @@ public final class MXSFTPPanelView: NSView {
             }
             if refresh, sessionGeneration == generation { await reload(currentPath) }
         } catch {
+            let snapshot = tracker.snapshot
+            history?(Self.isCancellation(error) ? .cancelled : .failed, snapshot.done, snapshot.total)
             await MainActor.run {
                 guard self.sessionGeneration == generation else { return }
                 self.finishBusy()
@@ -607,6 +621,122 @@ public final class MXSFTPPanelView: NSView {
                     self.setStatus("已取消 \(label)")
                 } else {
                     self.setStatus("\(label)失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    /// 构造 SFTP 传输的最近记录写入回调：成功/取消/失败都记录源目标与字节数。
+    private func sftpHistoryRecorder(direction: MXTransferRecord.Direction, fileName: String,
+                                     destination: String, localPath: String,
+                                     intent: SFTPTransferIntent) -> (MXTransferRecord.Phase, Int64, Int64?) -> Void {
+        { phase, done, total in
+            MXTransferHistory.shared.add(MXTransferRecord(
+                direction: direction, phase: phase, fileName: fileName, destination: destination,
+                transferredBytes: Int(done), expectedBytes: total.map(Int.init),
+                files: [URL(fileURLWithPath: localPath)],
+                sftp: intent, transferID: intent.transferID))
+        }
+    }
+
+    /// 在已连接的远程会话上安全重试失败/已取消的 SFTP 传输：复用原连接，源与目标保持原样，重试前重新校验本地条件。
+    public func retryTransfer(_ record: MXTransferRecord) {
+        guard let intent = record.sftp else { return }
+        guard mode == .remote, let client = remoteClient, client.isConnected else {
+            setStatus("原 SFTP 连接已断开，请重新连接后重试")
+            return
+        }
+        guard client.connectionID == intent.connectionID else {
+            setStatus("原连接已重建，请重新发起传输")
+            return
+        }
+        guard !busy, !listing else {
+            setStatus("请等待当前操作完成")
+            return
+        }
+        switch record.direction {
+        case .sftpUpload: retryUpload(intent, client: client)
+        case .sftpDownload: retryDownload(intent, client: client)
+        default: break
+        }
+    }
+
+    private func retryUpload(_ intent: SFTPTransferIntent, client: RemoteSftpClient) {
+        let source = URL(fileURLWithPath: intent.localPath)
+        guard FileManager.default.isReadableFile(atPath: source.path) else {
+            setStatus("原源文件已不存在或无法读取：\(source.path)")
+            return
+        }
+        // 重试是新的一次传输操作：新传输 ID，不与原尝试的记录合并。
+        let retryIntent = SFTPTransferIntent(connectionID: intent.connectionID, transferID: UUID(),
+                                             isDirectory: intent.isDirectory,
+                                             remotePath: intent.remotePath, localPath: intent.localPath)
+        let skipped = SftpSkipBox()
+        Task {
+            await runOperation("重试上传 \(source.lastPathComponent)", client: client,
+                               indeterminate: false, refresh: mode == .remote,
+                               resultNote: {
+                                   let count = skipped.value.count
+                                   return count == 0 ? nil : "上传完成，已跳过 \(count) 个符号链接"
+                               },
+                               history: sftpHistoryRecorder(direction: .sftpUpload, fileName: source.lastPathComponent,
+                                                            destination: intent.remotePath, localPath: source.path,
+                                                            intent: retryIntent)) { client, progress in
+                skipped.set(try await SftpRecursiveTransfer.upload(source, client: client,
+                                                                   into: intent.remotePath, progress: progress))
+            }
+        }
+    }
+
+    private func retryDownload(_ intent: SFTPTransferIntent, client: RemoteSftpClient) {
+        let target = URL(fileURLWithPath: intent.localPath)
+        let parent = target.deletingLastPathComponent()
+        guard FileManager.default.fileExists(atPath: parent.path) else {
+            setStatus("原下载位置已不存在：\(parent.path)")
+            return
+        }
+        // 与选择时的 safeLocalURL 约束一致：目标已存在且是符号链接时拒绝写入。
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: target.path),
+           attrs[.type] as? FileAttributeType == .typeSymbolicLink {
+            setStatus("下载目标是符号链接，拒绝写入：\(target.path)")
+            return
+        }
+        if intent.isDirectory {
+            let name = (intent.remotePath as NSString).lastPathComponent
+            guard !name.isEmpty, name != ".", name != "..", !name.contains("/") else {
+                setStatus("原远程目录名无效，请重新选择下载目标")
+                return
+            }
+            let retryIntent = SFTPTransferIntent(connectionID: intent.connectionID, transferID: UUID(),
+                                                 isDirectory: true,
+                                                 remotePath: intent.remotePath, localPath: target.path)
+            let entry = SftpEntry(path: intent.remotePath, name: name, isDirectory: true)
+            let skipped = SftpSkipBox()
+            Task {
+                await runOperation("重试下载目录 \(name)", client: client,
+                                   indeterminate: false, refresh: false,
+                                   resultNote: {
+                                       let count = skipped.value.count
+                                       return count == 0 ? nil : "下载完成，已跳过 \(count) 个符号链接"
+                                   },
+                                   history: sftpHistoryRecorder(direction: .sftpDownload, fileName: name,
+                                                                destination: target.path, localPath: target.path,
+                                                                intent: retryIntent)) { client, progress in
+                    skipped.set(try await SftpRecursiveTransfer.download(entry, client: client,
+                                                                         into: target, progress: progress))
+                }
+            }
+        } else {
+            let retryIntent = SFTPTransferIntent(connectionID: intent.connectionID, transferID: UUID(),
+                                                 isDirectory: false,
+                                                 remotePath: intent.remotePath, localPath: target.path)
+            Task {
+                await runOperation("重试下载 \(target.lastPathComponent)", client: client,
+                                   indeterminate: false, refresh: false,
+                                   history: sftpHistoryRecorder(direction: .sftpDownload, fileName: target.lastPathComponent,
+                                                                destination: target.path, localPath: target.path,
+                                                                intent: retryIntent)) { client, progress in
+                    try await client.download(remote: intent.remotePath, local: target, progress: progress)
                 }
             }
         }
@@ -736,12 +866,18 @@ public final class MXSFTPPanelView: NSView {
         Task {
             guard await runModal(panel) == .OK, let url = panel.url else { return }
             let skipped = SftpSkipBox()
+            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            let intent = SFTPTransferIntent(connectionID: client.connectionID ?? UUID(), transferID: UUID(),
+                                            isDirectory: isDirectory, remotePath: destination, localPath: url.path)
             await runOperation("上传 \(url.lastPathComponent)", client: client,
                                indeterminate: false, refresh: mode == .remote,
                                resultNote: {
                                    let count = skipped.value.count
                                    return count == 0 ? nil : "上传完成，已跳过 \(count) 个符号链接"
-                               }) { client, progress in
+                               },
+                               history: sftpHistoryRecorder(direction: .sftpUpload, fileName: url.lastPathComponent,
+                                                            destination: destination, localPath: url.path,
+                                                            intent: intent)) { client, progress in
                 skipped.set(try await SftpRecursiveTransfer.upload(url, client: client, into: destination, progress: progress))
             }
         }
@@ -777,12 +913,17 @@ public final class MXSFTPPanelView: NSView {
                     return
                 }
                 let skipped = SftpSkipBox()
+                let intent = SFTPTransferIntent(connectionID: client.connectionID ?? UUID(), transferID: UUID(),
+                                                isDirectory: true, remotePath: entry.path, localPath: target.path)
                 await runOperation("下载目录 \(entry.name)", client: client,
                                    indeterminate: false, refresh: false,
                                    resultNote: {
                                        let count = skipped.value.count
                                        return count == 0 ? nil : "下载完成，已跳过 \(count) 个符号链接"
-                                   }) { client, progress in
+                                   },
+                                   history: sftpHistoryRecorder(direction: .sftpDownload, fileName: entry.name,
+                                                                destination: target.path, localPath: target.path,
+                                                                intent: intent)) { client, progress in
                     skipped.set(try await SftpRecursiveTransfer.download(entry, client: client, into: target, progress: progress))
                 }
             }
@@ -793,8 +934,13 @@ public final class MXSFTPPanelView: NSView {
             panel.prompt = "下载"
             Task {
                 guard await runModal(panel) == .OK, let url = panel.url else { return }
+                let intent = SFTPTransferIntent(connectionID: client.connectionID ?? UUID(), transferID: UUID(),
+                                                isDirectory: false, remotePath: entry.path, localPath: url.path)
                 await runOperation("下载 \(entry.name)", client: client,
-                                   indeterminate: false, refresh: false) { client, progress in
+                                   indeterminate: false, refresh: false,
+                                   history: sftpHistoryRecorder(direction: .sftpDownload, fileName: entry.name,
+                                                                destination: url.path, localPath: url.path,
+                                                                intent: intent)) { client, progress in
                     try await client.download(remote: entry.path, local: url, progress: progress)
                 }
             }
@@ -1083,5 +1229,25 @@ final class SftpSkipBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return items
+    }
+}
+
+/// 传输结束线程回读最后一次进度，用于最近记录的字节数；后台进度回调与主线程快照并发安全。
+final class SftpProgressTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var doneValue: Int64 = 0
+    private var totalValue: Int64?
+
+    func update(_ done: Int64, _ total: Int64) {
+        lock.lock()
+        doneValue = done
+        totalValue = total
+        lock.unlock()
+    }
+
+    var snapshot: (done: Int64, total: Int64?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (doneValue, totalValue)
     }
 }

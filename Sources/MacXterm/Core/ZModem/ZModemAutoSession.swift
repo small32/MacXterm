@@ -175,14 +175,6 @@ final class ZModemSendSourceStore: @unchecked Sendable {
         }
     }
 
-    /// 串口等无窗格通道读取当前仍有效的首个授权（不消费、不撤销）。
-    func firstValidAuthorization() -> ZModemSendAuthorization? {
-        lock.withLock { authorizations.values.first(where: { !$0.isExpired }) }
-    }
-
-    /// 串口等无窗格通道读取当前仍有效的首个授权文件（不消费、不撤销）。
-    var pendingSendFile: URL? { firstValidAuthorization()?.file }
-
 }
 
 /// 自动会话依赖的最小引擎接口，生产环境由 ZModemTransfer 实现，测试可注入阻塞式假引擎。
@@ -191,6 +183,12 @@ protocol ZModemEngine: AnyObject, Sendable {
     func readForPeer() throws -> Data?
     func cancel()
     func finish() throws -> [URL]
+    /// 协议收尾（对端 ZFIN 已确认）后提前关闭引擎输入，促使引擎立即退出而不必等待对端确认重传的 ZFIN。
+    func closeInputEarly()
+}
+
+extension ZModemEngine {
+    func closeInputEarly() {}
 }
 
 // 读、写、取消由会话分置不同队列，引擎自身只接触各自的管道端或进程信号。
@@ -217,15 +215,19 @@ struct ZModemAutoConfiguration {
     var makeEngine: (ZModemTransfer.Direction) throws -> any ZModemEngine
     /// 主线程进度回调的最小间隔，测试可设为 0。
     var progressInterval: TimeInterval = 0.1
+    /// 引擎启动后连续无读写字节往来超过该秒数即判定传输停滞并失败；防止对端/引擎挂起时会话无限等待。
+    var stallTimeout: TimeInterval = 15
 
     init(receiveDirectory: @escaping () throws -> URL = { try ZModemAutoSession.defaultReceiveDirectory() },
          pendingSendFile: @escaping () -> URL? = { nil },
          makeEngine: @escaping (ZModemTransfer.Direction) throws -> any ZModemEngine = { try ZModemTransfer($0) },
-         progressInterval: TimeInterval = 0.1) {
+         progressInterval: TimeInterval = 0.1,
+         stallTimeout: TimeInterval = 15) {
         self.receiveDirectory = receiveDirectory
         self.pendingSendFile = pendingSendFile
         self.makeEngine = makeEngine
         self.progressInterval = progressInterval
+        self.stallTimeout = stallTimeout
     }
 }
 
@@ -261,6 +263,12 @@ final class ZModemAutoSession: @unchecked Sendable {
     private var engineCancelSent = false
     private var progressScheduled = false
     private var lastProgressDelivery: TimeInterval = 0
+    /// 停滞看门狗与提前收尾：引擎最后一次读写字节往来时刻、停滞判定、提前关闭请求。
+    private var lastEngineActivityAt: TimeInterval = 0
+    private var stallTimedOut = false
+    private var earlyShutdownRequested = false
+    private var stallWatchdog: DispatchSourceTimer?
+    private let stallTimeout: TimeInterval
 
     init(direction: ZModemDirection,
          configuration: ZModemAutoConfiguration,
@@ -273,6 +281,7 @@ final class ZModemAutoSession: @unchecked Sendable {
         self.onCompletion = onCompletion
         self.onProgress = onProgress
         self.progressInterval = max(0, configuration.progressInterval)
+        self.stallTimeout = max(1, configuration.stallTimeout)
         let suffix = UUID().uuidString
         writerQueue = DispatchQueue(label: "macxterm.zmodem.auto.writer.\(suffix)", qos: .userInitiated)
         readerQueue = DispatchQueue(label: "macxterm.zmodem.auto.reader.\(suffix)", qos: .userInitiated)
@@ -319,6 +328,56 @@ final class ZModemAutoSession: @unchecked Sendable {
         guard !engineCancelSent, let target else { return nil }
         engineCancelSent = true
         return target
+    }
+
+    /// 宿主确认协议收尾（对端 ZFIN 已收且本地引擎已回最终 ZFIN）后调用：提前关闭引擎输入，
+    /// 让引擎立即退出，而不必等待已退出的对端确认重传的 ZFIN（真实场景中该等待可达数十秒）。
+    func requestEarlyEngineShutdown() {
+        condition.lock()
+        guard !finished && !cancelled && !earlyShutdownRequested, let target = engine else {
+            condition.unlock()
+            return
+        }
+        earlyShutdownRequested = true
+        condition.unlock()
+        target.closeInputEarly()
+    }
+
+    /// 引擎读写字节往来成功时刷新停滞看门狗的活性时刻。
+    private func noteEngineActivity() {
+        condition.lock()
+        lastEngineActivityAt = ProcessInfo.processInfo.systemUptime
+        condition.unlock()
+    }
+
+    /// 在 writerQueue（引擎创建后）启动停滞看门狗；每秒检查一次引擎读写活性。
+    private func startStallWatchdog() {
+        condition.lock()
+        lastEngineActivityAt = ProcessInfo.processInfo.systemUptime
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "macxterm.zmodem.auto.stall", qos: .utility))
+        stallWatchdog = timer
+        condition.unlock()
+        timer.schedule(deadline: .now() + stallTimeout, repeating: 1)
+        timer.setEventHandler { [weak self] in self?.stallWatchdogTick() }
+        timer.resume()
+    }
+
+    private func stallWatchdogTick() {
+        condition.lock()
+        guard !finished && !cancelled && !stallTimedOut && !readerDone, let target = engine else {
+            condition.unlock()
+            return
+        }
+        let idle = ProcessInfo.processInfo.systemUptime - lastEngineActivityAt
+        guard idle > stallTimeout else {
+            condition.unlock()
+            return
+        }
+        stallTimedOut = true
+        let cancelTarget = takeEngineCancelLocked(target)
+        condition.broadcast()
+        condition.unlock()
+        cancelTarget?.cancel()
     }
 
     static func defaultReceiveDirectory(fileManager: FileManager = .default,
@@ -525,6 +584,7 @@ final class ZModemAutoSession: @unchecked Sendable {
         }
 
         // 先启动读端持续排空 lrzsz 的输出，再写入对端数据，避免大块写入时管道互相填满。
+        startStallWatchdog()
         readerQueue.async { [self] in readLoop(engine: newEngine) }
         drainLoop(engine: newEngine)
         waitForReader(engine: newEngine)
@@ -544,6 +604,7 @@ final class ZModemAutoSession: @unchecked Sendable {
             do {
                 try engine.writeFromPeer(chunk)
                 recordProgress(received: chunk.count)
+                noteEngineActivity()
             } catch {
                 // 本地进程可能已成功退出，写端 EPIPE 不应盖过 finish 的退出状态。
                 return
@@ -558,6 +619,7 @@ final class ZModemAutoSession: @unchecked Sendable {
                 guard let chunk = try engine.readForPeer() else { break }
                 if !chunk.isEmpty {
                     recordProgress(sent: chunk.count)
+                    noteEngineActivity()
                     deliverToPeer(chunk)
                 }
             } catch {
@@ -646,6 +708,7 @@ final class ZModemAutoSession: @unchecked Sendable {
         condition.lock()
         finalizing = true
         let shouldCancel = wasCancelled || cancelled
+        let stalled = stallTimedOut
         let cancelTarget = shouldCancel ? takeEngineCancelLocked(self.engine ?? engine) : nil
         let failureBeforeEOF = readError
         condition.unlock()
@@ -654,6 +717,12 @@ final class ZModemAutoSession: @unchecked Sendable {
             cancelTarget?.cancel()
             _ = try? engine.finish()
             complete(.cancelled(reason: nil))
+            return
+        }
+        if stalled {
+            // 停滞看门狗已终止引擎：回收进程后以停滞失败收尾，不再等待可能的正常退出。
+            _ = try? engine.finish()
+            complete(.failed(reason: "传输停滞超时：超过 \(Int(stallTimeout)) 秒没有数据往来"))
             return
         }
         do {
@@ -694,11 +763,15 @@ final class ZModemAutoSession: @unchecked Sendable {
             return
         }
         finished = true
+        // NSLock 不可重入：锁内只取出看门狗引用并清空，取消必须在解锁之后执行。
+        let watchdog = stallWatchdog
+        stallWatchdog = nil
         let sendAbort = notifyPeerAbort && !cancelled
         let finalProgress = ZModemProgress(bytesSentToPeer: bytesSentToPeer, bytesReceivedFromPeer: bytesReceivedFromPeer,
                                            expectedBytes: expectedTransferBytes)
         let hasProgress = bytesSentToPeer > 0 || bytesReceivedFromPeer > 0
         condition.unlock()
+        watchdog?.cancel()
         if sendAbort {
             DispatchQueue.main.async { [weak self] in
                 self?.onOutput(Self.abortSequence)

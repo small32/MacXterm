@@ -1428,16 +1428,19 @@ final class VNCEncodingTests: XCTestCase {
 
     func testTightPNGSubencodingDecodesRealPNG() throws {
         let png = vncMakeTestPNG(width: 2, height: 2)
-        let wire = [UInt8]([0xA0]) + vncCompactLength(png.count) + png
-        let decoder = VNCEncodingDecoder(width: 2, height: 2)
-        var fb = Data(count: 2 * 2 * 4)
-        try vncDecode(decoder, wire, encoding: 7, w: 2, h: 2, fb: &fb)
+        let wire = [UInt8(0xA0)] + vncCompactLength(png.count) + png
         var expected = VNCTestCanvas(width: 2, height: 2)
         expected.set(x: 0, y: 0, (255, 0, 0))
         expected.set(x: 1, y: 0, (0, 255, 0))
         expected.set(x: 0, y: 1, (0, 0, 255))
         expected.set(x: 1, y: 1, (255, 255, 0))
-        XCTAssertEqual(Array(fb), expected.pixels)
+        // 顶层编码 7 与 -260 走同一条 Tight 线格式，真 PNG 像素值必须一致。
+        for encoding in [VNCEncodingID.tight, VNCEncodingID.tightPNG] {
+            let decoder = VNCEncodingDecoder(width: 2, height: 2)
+            var fb = Data(count: 2 * 2 * 4)
+            try vncDecode(decoder, wire, encoding: encoding, w: 2, h: 2, fb: &fb)
+            XCTAssertEqual(Array(fb), expected.pixels, "encoding \(encoding) 像素不匹配")
+        }
     }
 
     func testRawRectangleSupports16bppRGB565PixelFormat() throws {
@@ -1589,6 +1592,28 @@ final class VNCEncodingTests: XCTestCase {
             XCTAssertEqual(Array(request.prefix(2)), [3, index == 0 ? 0 : 1])
             XCTAssertEqual(Array(request.suffix(4)), [0, 16, 0, 12])
         }
+    }
+
+    func testLoopbackDispatchesTightPNGEncodingIDRectangle() throws {
+        // 服务器直接以顶层编码 -260 发送 2×2 真 PNG 矩形，客户端须经网络分发解码出正确像素。
+        let png = vncMakeTestPNG(width: 2, height: 2)
+        let update = vncFramebufferUpdate([
+            vncRect(x: 0, y: 0, w: 2, h: 2, encoding: VNCEncodingID.tightPNG,
+                    payload: [UInt8(0xA0)] + vncCompactLength(png.count) + png),
+            vncRect(x: 2, y: 0, w: 2, h: 2, encoding: 7, payload: [0x80, 12, 34, 56])
+        ])
+        let server = try VNCLoopbackServer(width: 4, height: 2, updates: [update])
+        let client = try server.makeClient()
+        defer {
+            client.close()
+            server.wait()
+            XCTAssertNil(server.failure)
+        }
+        _ = try client.connect()
+        let frame = try client.nextFrame()
+        XCTAssertEqual(Array(frame.rgba),
+                       [255, 0, 0, 255, 0, 255, 0, 255, 12, 34, 56, 255, 12, 34, 56, 255,
+                        0, 0, 255, 255, 255, 255, 0, 255, 12, 34, 56, 255, 12, 34, 56, 255])
     }
 
     func testLoopbackSendWheelEmitsButtonPressReleasePairsAtTrackedPointer() throws {

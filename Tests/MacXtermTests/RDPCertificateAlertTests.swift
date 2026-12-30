@@ -28,7 +28,11 @@ final class RDPCertificateAlertTests: XCTestCase {
         XCTAssertEqual(skip.keyEquivalent, "")
         XCTAssertTrue(skip.hasDestructiveAction)
         XCTAssertTrue(alert.informativeText.contains("证书链未受系统信任"))
-        XCTAssertTrue(alert.informativeText.contains("证书被替换"))
+        // 例外按指纹绑定：换证会重新提示，文案不得再宣称“不再提示/不再验证”。
+        XCTAssertTrue(alert.informativeText.contains("重新提示"))
+        XCTAssertTrue(alert.informativeText.contains("指纹一致"))
+        XCTAssertFalse(alert.informativeText.contains("不再验证证书"))
+        XCTAssertFalse(alert.informativeText.contains("也不会再提示"))
     }
 
     @MainActor

@@ -34,7 +34,7 @@ public enum RDPCertificateAlert {
         alert.icon = NSImage(named: NSImage.cautionName)
         alert.messageText = "无法验证 RDP 服务器的身份"
         let reason = info.failureReason ?? "服务器证书未通过验证"
-        alert.informativeText = "\(reason)。请先向管理员核对证书指纹。\n\n跳过后，此地址和端口的连接将不再验证证书。即使证书被替换，也不会再提示，可能连到冒充的服务器。"
+        alert.informativeText = "\(reason)。请先向管理员核对证书指纹。\n\n跳过后，此地址和端口将记住该指纹，之后只有证书指纹一致才继续连接；证书被替换为其他指纹时会重新提示，不再无条件放行。"
 
         let host = info.host.contains(":") ? "[\(info.host)]" : info.host
         let details = NSStackView()

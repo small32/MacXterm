@@ -29,6 +29,7 @@ final class ZModemTransfer {
     private let destination: URL?
     private let stateLock = NSLock()
     private var cancellationRequested = false
+    private var inputClosed = false
 
     init(_ direction: Direction,
          tools: [URL]? = nil,
@@ -188,6 +189,21 @@ final class ZModemTransfer {
         if process.isRunning { process.terminate() }
     }
 
+    /// 协议收尾完成后提前关闭引擎输入（幂等，finish 的关闭共用同一守卫）；引擎读到 EOF 即可退出。
+    func closeInputEarly() {
+        closeInput()
+    }
+
+    private func closeInput() {
+        let shouldClose = stateLock.withLock { () -> Bool in
+            guard !inputClosed else { return false }
+            inputClosed = true
+            return true
+        }
+        guard shouldClose else { return }
+        try? input.fileHandleForWriting.close()
+    }
+
     /// 在后台队列有界等待子进程退出，避免异常环境里 waitUntilExit 永久阻塞；超时后 SIGKILL。
     private func waitForTermination(timeout: TimeInterval) {
         let deadline = Date().addingTimeInterval(timeout)
@@ -203,7 +219,7 @@ final class ZModemTransfer {
     /// Call once after draining output. Only publish complete files after a successful exit.
     func finish() throws -> [URL] {
         defer { try? FileManager.default.removeItem(at: staging) }
-        try input.fileHandleForWriting.close()
+        closeInput()
         let wasCancelled = stateLock.withLock { cancellationRequested }
         waitForTermination(timeout: wasCancelled ? 2 : 30)
         guard process.terminationReason == .exit, process.terminationStatus == 0 else {

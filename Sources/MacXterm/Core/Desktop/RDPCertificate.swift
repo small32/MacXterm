@@ -14,8 +14,7 @@ public struct RDPCertificateInfo: Sendable, Equatable {
     public let failureReason: String?
 }
 
-/// UI 提供的回调：收到不受信证书信息后决定弹窗。
-/// 返回 true 表示用户选择跳过本机对该主机+端口的证书校验并记住；false 表示拒绝连接。
+/// 返回 true 仅接受并记住该主机和端口的当前证书指纹；false 拒绝连接。
 public typealias RDPCertificatePrompt = @Sendable (RDPCertificateInfo) async -> Bool
 
 /// 按主机+端口记住的 RDP 证书跳过例外，持久化到 JSON 文件（不保存任何凭据）。

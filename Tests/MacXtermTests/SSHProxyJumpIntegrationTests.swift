@@ -112,6 +112,7 @@ final class SSHProxyJumpIntegrationTests: XCTestCase {
             HostName 127.0.0.1
             Port \(jumpPort)
             User \(NSUserName())
+            IdentityFile \(path("id_ed25519"))
 
         Host final.test
             HostName 127.0.0.1

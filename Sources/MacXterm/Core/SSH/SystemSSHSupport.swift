@@ -363,15 +363,7 @@ public enum SystemSSHSupport {
         guard !entries.isEmpty else { throw SSHError.connectFailed("缺少主机密钥条目") }
         var lines: [String] = []
         for entry in entries {
-            try validateHost(entry.host)
-            guard entry.port > 0, !entry.keys.isEmpty else { throw SSHError.connectFailed("主机密钥不完整") }
-            let prefix = entry.port == 22 ? entry.host : "[\(entry.host)]:\(entry.port)"
-            for line in entry.keys {
-                guard allowedHostKeyTypes.contains(line.keyType) else {
-                    throw SSHError.connectFailed("不支持的主机密钥类型：\(line.keyType)")
-                }
-                lines.append("\(prefix) \(line.publicKeyLine)")
-            }
+            lines.append(contentsOf: try knownHostsLines(for: entry))
         }
         let url = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("macxterm-known-hosts-" + UUID().uuidString)
@@ -388,6 +380,52 @@ public enum SystemSSHSupport {
             throw SSHError.connectFailed("写入临时 known_hosts 失败")
         }
         return url
+    }
+
+    /// 创建空的 0600 临时 known_hosts 文件；链式取密钥按跳确认后追加，调用方负责删除。
+    static func createTemporaryKnownHostsFile() throws -> URL {
+        let url = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("macxterm-known-hosts-" + UUID().uuidString)
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+            throw SSHError.connectFailed("创建临时 known_hosts 失败")
+        }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return url
+    }
+
+    /// 把一跳已确认的条目追加到临时 known_hosts（校验规则与整体写入一致）。
+    static func appendTemporaryKnownHosts(entries: [(host: String, port: UInt16, keys: [HostKeyLine])], to url: URL) throws {
+        var lines: [String] = []
+        for entry in entries {
+            lines.append(contentsOf: try knownHostsLines(for: entry))
+        }
+        guard let data = (lines.joined(separator: "\n") + "\n").data(using: .utf8) else {
+            throw SSHError.connectFailed("写入临时 known_hosts 失败")
+        }
+        guard let handle = try? FileHandle(forWritingTo: url) else {
+            throw SSHError.connectFailed("写入临时 known_hosts 失败")
+        }
+        do {
+            try handle.seekToEnd()
+            try handle.write(contentsOf: data)
+            try handle.close()
+        } catch {
+            try? handle.close()
+            throw SSHError.connectFailed("写入临时 known_hosts 失败")
+        }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    private static func knownHostsLines(for entry: (host: String, port: UInt16, keys: [HostKeyLine])) throws -> [String] {
+        try validateHost(entry.host)
+        guard entry.port > 0, !entry.keys.isEmpty else { throw SSHError.connectFailed("主机密钥不完整") }
+        let prefix = entry.port == 22 ? entry.host : "[\(entry.host)]:\(entry.port)"
+        return try entry.keys.map { line in
+            guard allowedHostKeyTypes.contains(line.keyType) else {
+                throw SSHError.connectFailed("不支持的主机密钥类型：\(line.keyType)")
+            }
+            return "\(prefix) \(line.publicKeyLine)"
+        }
     }
 
     /// 供兼容旧调用的私有实现（下面原函数体改名）
@@ -434,7 +472,20 @@ public enum SystemSSHSupport {
         public let alias: String?
         public let host: String
         public let port: UInt16
+        /// 该跳的登录用户（身份）；跳板未显式配置时沿用最终目标用户。
+        public let user: String?
         public let keys: [HostKeyLine]
+
+        public init(role: SystemSSHHostKeyHopRole, order: Int, alias: String?,
+                    host: String, port: UInt16, user: String? = nil, keys: [HostKeyLine]) {
+            self.role = role
+            self.order = order
+            self.alias = alias
+            self.host = host
+            self.port = port
+            self.user = user
+            self.keys = keys
+        }
 
         public var title: String {
             switch role {
@@ -449,8 +500,15 @@ public enum SystemSSHSupport {
 
         public var displayText: String {
             let address = port == 22 ? host : "\(host):\(port)"
-            return (["\(title): \(address)"] + keys.map { "  \($0.keyType) \($0.fingerprint)" })
+            let identity = user.map { $0.isEmpty ? "" : "\($0)@" } ?? ""
+            return (["\(title): \(identity)\(address)"] + keys.map { "  \($0.keyType) \($0.fingerprint)" })
                 .joined(separator: "\n")
+        }
+
+        /// 与全局 `flatText` 行格式一致的单跳扁平文案（每密钥一行 "host[:port] keyType SHA256:…"）。
+        public var flatText: String {
+            let label = port == 22 ? host : "\(host):\(port)"
+            return keys.map { "\(label) \($0.keyType) \($0.fingerprint)" }.joined(separator: "\n")
         }
     }
 
@@ -492,15 +550,18 @@ public enum SystemSSHSupport {
             entries.first { $0.host == host && $0.port == port }?.keys ?? []
         }
         let jumps = resolved?.jumpChain ?? []
+        let finalUser = resolved?.user ?? config.user
         var hops: [SystemSSHHostKeyConfirmationHop] = jumps.enumerated().map { index, jump in
             SystemSSHHostKeyConfirmationHop(role: .jump, order: index + 1, alias: jump.alias,
                                             host: jump.host, port: jump.port,
+                                            user: jump.user ?? finalUser,
                                             keys: keys(for: jump.host, port: jump.port))
         }
         let finalHost = resolved?.host ?? config.host
         let finalPort = resolved?.port ?? config.port
         hops.append(SystemSSHHostKeyConfirmationHop(role: .finalTarget, order: hops.count + 1,
                                                     alias: config.host, host: finalHost, port: finalPort,
+                                                    user: finalUser,
                                                     keys: keys(for: finalHost, port: finalPort)))
         let flatText = entries.flatMap { entry in
             let label = entry.port == 22 ? entry.host : "\(entry.host):\(entry.port)"
@@ -509,49 +570,146 @@ public enum SystemSSHSupport {
         return SystemSSHHostKeyConfirmation(hops: hops, flatText: flatText)
     }
 
-    /// 获取最终目标及所有 ProxyJump 跳板机的密钥、执行主机密钥确认、写入 0600 临时 known_hosts 与临时 `-F` 配置。
+    /// 获取最终目标及所有 ProxyJump 跳板机的密钥、逐跳执行主机密钥确认、写入 0600 临时 known_hosts 与临时 `-F` 配置。
     /// 仅当显式设置 `MACXTERM_SSH_CONFIG` 时读取白名单配置；默认不触碰用户 ~/.ssh/config。
-    public static func prepareHostKeys(config: SSHConfig, confirmation: (String) -> Bool,
+    /// confirmation 按跳板链顺序逐跳调用（每跳一次）；任一跳拒绝即抛 `hostKeyRejected` 并清理全部临时文件。
+    public static func prepareHostKeys(config: SSHConfig, authPlan: SystemSSHAuthPlan? = nil,
+                                       confirmation: (String) -> Bool,
                                        keySelection: ((String, UInt16, [HostKeyLine]) throws -> [HostKeyLine])? = nil) async throws -> SystemSSHHostKeyMaterial {
-        try await prepareGroupedHostKeys(config: config,
-                                         confirmation: { confirmation($0.flatText) },
-                                         keySelection: keySelection)
+        try await prepareGroupedHostKeysInternal(config: config, authPlan: authPlan,
+                                                 confirmation: { hop in confirmation(hop.flatText) },
+                                                 keySelection: keySelection)
     }
 
-    /// 结构化确认版本：回调可按“跳板机 / 最终目标”分组展示 `confirmation.hops` 与 `confirmation.displayText`。
-    public static func prepareGroupedHostKeys(config: SSHConfig,
-                                              confirmation: (SystemSSHHostKeyConfirmation) -> Bool,
+    /// 结构化逐跳确认版本：回调收到单跳 `SystemSSHHostKeyConfirmationHop`（含身份用户、地址与指纹），
+    /// 按跳板链顺序先跳板机后最终目标逐跳调用；返回 false 即中断整条链式取密钥流程。
+    public static func prepareGroupedHostKeys(config: SSHConfig, authPlan: SystemSSHAuthPlan? = nil,
+                                              confirmation: (SystemSSHHostKeyConfirmationHop) -> Bool,
                                               keySelection: ((String, UInt16, [HostKeyLine]) throws -> [HostKeyLine])? = nil) async throws -> SystemSSHHostKeyMaterial {
+        try await prepareGroupedHostKeysInternal(config: config, authPlan: authPlan,
+                                                 confirmation: confirmation, keySelection: keySelection)
+    }
+
+    /// 链式取密钥核心流程（`scanObserver` 为内部测试接缝，记录每次 keyscan 的实际拨号目标）：
+    /// 1. 按白名单解析结果生成扫描计划：第一跳直扫；其余每跳经已确认前置跳的回环隧道到达，禁止直连回退。
+    /// 2. 每跳扫描 → keySelection → 逐跳确认 → 追加写入临时 known_hosts；任一跳失败即清理并抛出。
+    /// 3. 隧道跳要求该跳显式配置 IdentityFile 或会话为 agent 认证；绝不把最终目标的私钥/口令/askpass 转给跳板。
+    static func prepareGroupedHostKeysInternal(config: SSHConfig,
+                                               authPlan: SystemSSHAuthPlan? = nil,
+                                               confirmation: (SystemSSHHostKeyConfirmationHop) -> Bool,
+                                               keySelection: ((String, UInt16, [HostKeyLine]) throws -> [HostKeyLine])? = nil,
+                                               scanObserver: ((SSHHostKeyScanObservation) -> Void)? = nil) async throws -> SystemSSHHostKeyMaterial {
         let optIn = try resolvedTargetIfOptedIn(config: config)
         let resolved = optIn?.0
-        let targets = resolved?.knownHostsTargets ?? [(config.host, config.port)]
+        let steps = SystemSSHChainScan.plan(resolved: resolved, config: config)
+        let plan = authPlan ?? SystemSSHSupport.systemSSHAuthentication(for: config.authMethod)
+        let currentAgentSocket = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"]
+        let agentAuthorized = plan == .agent && !(currentAgentSocket ?? "").isEmpty
+
+        for step in steps {
+            guard case .tunnel(let destination, let preceding) = step.route else { continue }
+            for endpoint in [destination] + preceding where endpoint.identityFile == nil && !agentAuthorized {
+                throw SSHError.connectFailed("跳板 \(endpoint.host):\(endpoint.port) 未显式配置 IdentityFile，且会话不是 agent 认证；"
+                    + "不会把最终目标的私钥或口令转给跳板，无法继续链式取密钥")
+            }
+        }
+
+        let knownHostsURL = try createTemporaryKnownHostsFile()
+        var confirmedEntries: [(host: String, port: UInt16, keys: [HostKeyLine])] = []
+        var confirmedTargets = Set<String>()
+        do {
+            for step in steps {
+                try Task.checkCancellation()
+                let reuseKey = "\(step.endpoint.host):\(step.endpoint.port)"
+                // 同一 host:port 已在本链中确认过（如自跳/重复跳板）：直接复用，不重扫也不重问。
+                if confirmedTargets.contains(reuseKey) { continue }
+                let scanned: [HostKeyLine]
+                switch step.route {
+                case .direct:
+                    scanObserver?(SSHHostKeyScanObservation(
+                        role: step.role, order: step.order,
+                        realHost: step.endpoint.host, realPort: step.endpoint.port,
+                        dialHost: step.endpoint.host, dialPort: step.endpoint.port,
+                        viaTunnel: false, tunnelLocalPort: nil))
+                    scanned = try await fetchHostKeys(host: step.endpoint.host, port: step.endpoint.port,
+                                                      timeout: config.timeout)
+                case .tunnel(let destination, let preceding):
+                    let tunnel = SystemSSHChainTunnel(config: config, step: step, destination: destination,
+                                                      preceding: preceding, knownHostsURL: knownHostsURL,
+                                                      plan: plan, agentAuthorized: agentAuthorized)
+                    let localPort: UInt16
+                    do {
+                        localPort = try await tunnel.open()
+                    } catch {
+                        tunnel.teardown()
+                        throw error
+                    }
+                    defer { tunnel.teardown() }
+                    scanObserver?(SSHHostKeyScanObservation(
+                        role: step.role, order: step.order,
+                        realHost: step.endpoint.host, realPort: step.endpoint.port,
+                        dialHost: "127.0.0.1", dialPort: localPort,
+                        viaTunnel: true, tunnelLocalPort: localPort))
+                    scanned = try await fetchHostKeys(host: "127.0.0.1", port: localPort, timeout: config.timeout)
+                }
+                let keys = try keySelection?(step.endpoint.host, step.endpoint.port, scanned) ?? scanned
+                guard !keys.isEmpty else { throw SSHError.hostKeyRejected }
+                let hop = makeConfirmationHop(step: step, keys: keys, resolved: resolved, config: config)
+                guard confirmation(hop) else { throw SSHError.hostKeyRejected }
+                try appendTemporaryKnownHosts(entries: [(step.endpoint.host, step.endpoint.port, keys)],
+                                              to: knownHostsURL)
+                confirmedEntries.append((step.endpoint.host, step.endpoint.port, keys))
+                confirmedTargets.insert(reuseKey)
+            }
+        } catch {
+            removeTemporaryKnownHosts(knownHostsURL)
+            throw error
+        }
+
+        // 返回顺序保留 knownHostsTargets 语义（最终目标在前），维持 SFTP 对 entries.first 的假设；
+        // known_hosts 文件内容按确认顺序追加，与返回顺序无关。
+        let orderedTargets = resolved?.knownHostsTargets ?? [(config.host, config.port)]
         var entries: [(host: String, port: UInt16, keys: [HostKeyLine])] = []
-        for (host, port) in targets {
-            let scanned = try await fetchHostKeys(host: host, port: port, timeout: config.timeout)
-            let keys = try keySelection?(host, port, scanned) ?? scanned
-            guard !keys.isEmpty else { throw SSHError.hostKeyRejected }
-            entries.append((host, port, keys))
+        for target in orderedTargets {
+            guard let match = confirmedEntries.first(where: { $0.host == target.host && $0.port == target.port }) else {
+                removeTemporaryKnownHosts(knownHostsURL)
+                throw SSHError.connectFailed("链式取密钥结果缺少目标 \(target.host):\(target.port)")
+            }
+            entries.append(match)
         }
-        let grouped = makeHostKeyConfirmation(config: config, resolved: resolved, entries: entries)
-        guard confirmation(grouped) else {
-            throw SSHError.hostKeyRejected
-        }
-        let knownHosts = try makeTemporaryKnownHosts(entries: entries)
+        let grouped = makeHostKeyConfirmation(config: config, resolved: resolved, entries: confirmedEntries)
         let tempConfig: URL?
         if let resolved {
             do {
-                tempConfig = try SSHConfigWhitelist.makeTemporaryConfig(resolved: resolved, knownHostsURL: knownHosts)
+                tempConfig = try SSHConfigWhitelist.makeTemporaryConfig(resolved: resolved, knownHostsURL: knownHostsURL)
             } catch {
-                removeTemporaryKnownHosts(knownHosts)
+                removeTemporaryKnownHosts(knownHostsURL)
                 throw error
             }
         } else {
             tempConfig = nil
         }
         SSHConfigOptInState.shared.recordSystemSSHSession(configPath: optIn?.1.path)
-        return SystemSSHHostKeyMaterial(entries: entries, knownHostsURL: knownHosts,
+        return SystemSSHHostKeyMaterial(entries: entries, knownHostsURL: knownHostsURL,
                                         tempConfigURL: tempConfig, resolved: resolved,
                                         confirmation: grouped)
+    }
+
+    private static func makeConfirmationHop(step: SSHChainScanStep, keys: [HostKeyLine],
+                                            resolved: SSHResolvedTarget?, config: SSHConfig) -> SystemSSHHostKeyConfirmationHop {
+        let alias: String?
+        switch step.role {
+        case .jump:
+            let index = step.order - 1
+            alias = resolved.flatMap { target in
+                index < target.jumpChain.count ? target.jumpChain[index].alias : nil
+            }
+        case .finalTarget:
+            alias = config.host
+        }
+        return SystemSSHHostKeyConfirmationHop(role: step.role, order: step.order, alias: alias,
+                                               host: step.endpoint.host, port: step.endpoint.port,
+                                               user: step.endpoint.user, keys: keys)
     }
 
     public static func cleanupHostKeyMaterial(_ material: SystemSSHHostKeyMaterial?) {
@@ -628,6 +786,14 @@ public enum SystemSSHSupport {
 
     /// 构造 ssh 子进程环境：白名单继承基础变量，TERM 来自 config；SSH_AUTH_SOCK 只在 agent 方案保留；不继承 GIT_* 等配置。
     public static func makeLaunchEnvironment(config: SSHConfig, plan: SystemSSHAuthPlan, askpassEnvironment: [String: String] = [:]) -> [String: String] {
+        let agentAuthorized: Bool
+        if case .agent = plan { agentAuthorized = true } else { agentAuthorized = false }
+        return makeLaunchEnvironment(config: config, agentSocketAuthorized: agentAuthorized,
+                                     askpassEnvironment: askpassEnvironment)
+    }
+
+    /// 隧道等无完整认证方案内部调用：按“agent 是否获授权”决定是否继承 SSH_AUTH_SOCK。
+    static func makeLaunchEnvironment(config: SSHConfig, agentSocketAuthorized: Bool, askpassEnvironment: [String: String] = [:]) -> [String: String] {
         let current = ProcessInfo.processInfo.environment
         var env: [String: String] = [:]
         for key in inheritedEnvironmentKeys {
@@ -639,7 +805,7 @@ public enum SystemSSHSupport {
             env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         }
         env["TERM"] = config.terminalType.isEmpty ? "xterm-256color" : config.terminalType
-        if case .agent = plan, let socket = current["SSH_AUTH_SOCK"], !socket.isEmpty {
+        if agentSocketAuthorized, let socket = current["SSH_AUTH_SOCK"], !socket.isEmpty {
             env["SSH_AUTH_SOCK"] = socket
         }
         for (key, value) in askpassEnvironment {

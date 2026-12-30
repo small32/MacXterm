@@ -306,6 +306,9 @@ public enum SSHConfigWhitelist {
             "    GlobalKnownHostsFile /dev/null",
             "    UpdateHostKeys no",
             "    IdentitiesOnly yes",
+            // 禁止默认用户身份：未显式配置 IdentityFile 的主机（含跳板）不加载 ~/.ssh/id_* 等默认私钥；
+            // 命令行 -i（会话私钥）不受影响，跳板身份只来自其自身 Host 段。
+            "    IdentityFile none",
             "    ConnectTimeout 15",
         ]
         for section in resolved.matchingSections {
@@ -318,9 +321,6 @@ public enum SSHConfigWhitelist {
             if let port = section.config.port { lines.append("    Port \(port)") }
             if let identity = section.config.identityFile { lines.append("    IdentityFile \(identity)") }
         }
-        if let identity = resolved.identityFile {
-            lines += ["", "Host *", "    IdentityFile \(identity)"]
-        }
         try (lines.joined(separator: "\n") + "\n").write(to: file, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         return file
@@ -331,7 +331,8 @@ public enum SSHConfigWhitelist {
         try? FileManager.default.removeItem(at: dir)
     }
 
-    private static func validateValue(_ value: String, keyword: String, allowNegation: Bool = false) throws {
+    /// 白名单值校验（隧道配置等内部构造复用同一规则）。
+    static func validateValue(_ value: String, keyword: String, allowNegation: Bool = false) throws {
         let body = allowNegation && value.hasPrefix("!") ? String(value.dropFirst()) : value
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "@._-/:+,~[]*?^\\"))
         let scalars = body.unicodeScalars

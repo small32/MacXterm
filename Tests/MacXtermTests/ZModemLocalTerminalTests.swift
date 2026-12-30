@@ -390,6 +390,7 @@ final class ZModemLocalTerminalTests: XCTestCase {
 }
 
 
+@MainActor
 final class ZModemSerialBridgeTests: XCTestCase {
     private func realTools() throws -> URL {
         guard let bin = ProcessInfo.processInfo.environment["LRZSZ_TEST_BIN"], !bin.isEmpty,
@@ -400,15 +401,19 @@ final class ZModemSerialBridgeTests: XCTestCase {
         return URL(fileURLWithPath: bin)
     }
 
-    private func waitUntil(_ timeout: TimeInterval = 15, _ condition: () -> Bool) -> Bool {
+    /// 测试体经 @MainActor 在主线程执行；轮询用 Task.sleep 让出主线程，
+    /// 主队列上的 PtySession 输出分发与会话完成回调得以正常处理（不得从非主线程驱动 RunLoop.main）。
+    @MainActor
+    private func waitUntil(_ timeout: TimeInterval = 15, _ condition: () -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if condition() { return true }
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            try? await Task.sleep(nanoseconds: 20_000_000)
         }
         return condition()
     }
 
+    @MainActor
     func testSerialBridgeAutoReceivesRealLrzszWithoutRenderingBinary() async throws {
         let bin = try realTools()
         let fm = FileManager.default
@@ -439,8 +444,12 @@ final class ZModemSerialBridgeTests: XCTestCase {
         XCTAssertTrue(pty.start(command: "/bin/sh"))
         pty.write(data: Data("cd \(root.path) && \(bin.path)/sz payload.bin\n".utf8))
         let target = received.appendingPathComponent("payload.bin")
-        XCTAssertTrue(waitUntil { (try? Data(contentsOf: target)) == bytes && statuses.contains { $0.contains("接收完成") } })
-        XCTAssertTrue(waitUntil { bridge.isFilteringTail == false })
+        let ok = await waitUntil(20) {
+            (try? Data(contentsOf: target)) == bytes && statuses.contains { $0.contains("接收完成") }
+        }
+        XCTAssertTrue(ok, "200KB 接收应在预算内完成 status=\(statuses)")
+        let tailCleared = await waitUntil(5) { !bridge.isFilteringTail }
+        XCTAssertTrue(tailCleared)
         bridge.expireTailIfNeeded()
         XCTAssertFalse(String(decoding: terminalText, as: UTF8.self).contains("**080"), "二进制尾包不得进入串口文本区")
         pty.terminate()
@@ -458,6 +467,28 @@ final class ZModemSerialBridgeTests: XCTestCase {
         func finish() throws -> [URL] { [] }
     }
 
+    /// 首次读取产出一帧、随后阻塞到取消的引擎：用于写失败路径。
+    private final class ZModemSerialOneShotEngine: ZModemEngine, @unchecked Sendable {
+        private let done = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var hasEmitted = false
+        func writeFromPeer(_ data: Data) throws {}
+        func readForPeer() throws -> Data? {
+            lock.lock()
+            let first = !hasEmitted
+            hasEmitted = true
+            lock.unlock()
+            if first {
+                return Data("**".utf8) + Data([0x18, 0x42]) + Data("09000000000234".utf8) + Data([0x0D, 0x8A])
+            }
+            done.wait()
+            return nil
+        }
+        func cancel() { done.signal() }
+        func finish() throws -> [URL] { [] }
+    }
+
+    @MainActor
     func testSerialBridgeCancelWritesFullAbortSequenceToSerial() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("zserial-cancel-" + UUID().uuidString)
@@ -466,6 +497,8 @@ final class ZModemSerialBridgeTests: XCTestCase {
         let captured = root.appendingPathComponent("captured.bin")
         let pty = PtySession()
         var config = ZModemAutoConfiguration()
+        // 接收目录必须落在临时目录：默认目录会触碰用户 ~/Downloads，违反测试隔离。
+        config.receiveDirectory = { root }
         config.makeEngine = { _ in ZModemSerialHangingEngine() }
         let bridge = ZModemSerialBridge(
             writeToSerial: { data in pty.write(data: data); return true },
@@ -479,26 +512,43 @@ final class ZModemSerialBridgeTests: XCTestCase {
         pty.write(data: Data("stty raw -echo; dd bs=10 count=1 of=\(captured.path) 2>/dev/null; echo CAPTURED_DONE\n".utf8))
         try await Task.sleep(nanoseconds: 350_000_000)
         bridge.accept(Data(ZModemStreamRouter.headerPrefix + [0x30]))
-        XCTAssertTrue(waitUntil { bridge.isTransferActive }, "接收引导头应启动串口 ZModem 会话")
+        let started = await waitUntil(5) { bridge.isTransferActive }
+        XCTAssertTrue(started, "接收引导头应启动串口 ZModem 会话")
         bridge.cancel()
-        XCTAssertTrue(waitUntil { (try? Data(contentsOf: captured)) == ZModemAutoSession.abortSequence },
-                      "取消必须把完整 10×CAN 写入串口，不能因部分写丢失")
+        let capturedAbort = await waitUntil(5) { (try? Data(contentsOf: captured)) == ZModemAutoSession.abortSequence }
+        XCTAssertTrue(capturedAbort, "取消必须把完整 10×CAN 写入串口，不能因部分写丢失")
         XCTAssertFalse(bridge.isTransferActive)
-        if let pid = pty.processIdentifier { kill(pid, SIGKILL) }
+        pty.terminate()
     }
 
+    @MainActor
     func testSerialBridgeAutoSendsRealLrzszWithAuthorizedFile() async throws {
         let bin = try realTools()
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("zserial-send-" + UUID().uuidString)
         try fm.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: root) }
-        let source = root.appendingPathComponent("upload.bin")
+        // 收发分离：发送源与对端 rz 的接收目录必须是不同路径，
+        // 否则目标文件就是源文件本身，内容断言退化为自我比较（同路径误通过）。
+        let sourceDir = root.appendingPathComponent("src")
+        let receiveDir = root.appendingPathComponent("recv")
+        try fm.createDirectory(at: sourceDir, withIntermediateDirectories: false)
+        try fm.createDirectory(at: receiveDir, withIntermediateDirectories: false)
+        let source = sourceDir.appendingPathComponent("upload.bin")
         let bytes = Data((0..<120_000).map { UInt8(truncatingIfNeeded: ($0 &* 11) &+ 5) })
         try bytes.write(to: source)
         let pane = UUID()
-        ZModemSendSourceStore.shared.clear()
+        let otherPane = UUID()
+        // pane 模拟串口通道自身的稳定标识（生产为 MXSerialPanelController.serialChannelID）。
+        // 不得清空全局授权（会波及测试间其他窗格的状态）；只登记本通道并在收尾撤销。
+        let otherFile = root.appendingPathComponent("other-pane.bin")
+        try Data("OTHER-PANE-MUST-SURVIVE".utf8).write(to: otherFile)
+        ZModemSendSourceStore.shared.authorize(paneID: otherPane, file: otherFile, destination: "本地终端")
         ZModemSendSourceStore.shared.authorize(paneID: pane, file: source, destination: "串口")
+        defer {
+            ZModemSendSourceStore.shared.revoke(paneID: pane)
+            ZModemSendSourceStore.shared.revoke(paneID: otherPane)
+        }
 
         let pty = PtySession()
         var statuses: [String] = []
@@ -517,10 +567,169 @@ final class ZModemSerialBridgeTests: XCTestCase {
         )
         pty.onOutput = { data in bridge.accept(data) }
         XCTAssertTrue(pty.start(command: "/bin/sh"))
-        pty.write(data: Data("cd \(root.path) && \(bin.path)/rz\n".utf8))
-        let target = root.appendingPathComponent("upload.bin")
-        XCTAssertTrue(waitUntil { (try? Data(contentsOf: target)) == bytes && statuses.contains { $0.contains("发送完成") } })
-        XCTAssertNil(ZModemSendSourceStore.shared.authorization(for: pane))
+        pty.write(data: Data("cd \(receiveDir.path) && \(bin.path)/rz\n".utf8))
+        let target = receiveDir.appendingPathComponent("upload.bin")
+        let ok = await waitUntil(20) {
+            fm.fileExists(atPath: target.path)
+                && (try? Data(contentsOf: target)) == bytes
+                && statuses.contains { $0.contains("发送完成") }
+        }
+        XCTAssertTrue(ok, "真实发送应完成 status=\(statuses)")
+        XCTAssertEqual(try Data(contentsOf: source), bytes, "发送源文件不得被对端写入触碰")
+        XCTAssertNil(ZModemSendSourceStore.shared.authorization(for: pane), "一次性授权应已消费")
+        XCTAssertNotNil(ZModemSendSourceStore.shared.authorization(for: otherPane), "其他窗格的授权不得被串口发送消费")
         pty.terminate()
+    }
+
+    /// 桥状态必须经内部锁串行化：多线程并发 accept/cancel/expireTailIfNeeded/updateConfiguration 不得崩溃。
+    func testSerialBridgeConcurrentAccessStaysConsistent() async throws {
+        final class Box<Value>: @unchecked Sendable {
+            private let lock = NSLock()
+            private var stored: Value
+            init(_ value: Value) { stored = value }
+            func mutate(_ body: (inout Value) -> Void) { lock.withLock { body(&stored) } }
+        }
+        let writes = Box(Data())
+        let statuses = Box<[String]>([])
+        var config = ZModemAutoConfiguration()
+        config.receiveDirectory = { FileManager.default.temporaryDirectory }
+        config.makeEngine = { _ in ZModemSerialHangingEngine() }
+        let bridge = ZModemSerialBridge(
+            writeToSerial: { data in writes.mutate { $0.append(data) }; return true },
+            onTerminal: { _ in },
+            onStatus: { text in statuses.mutate { $0.append(text) } },
+            configuration: config
+        )
+        let header = Data(ZModemStreamRouter.headerPrefix + [0x30])
+        let zfin = Data("**".utf8) + Data([0x18, 0x42]) + Data("0800000000022d".utf8) + Data([0x0D, 0x8A])
+        let chunks = [header, zfin, Data("plain shell output\r\n".utf8), Data(repeating: 0x18, count: 10), Data()]
+        let group = DispatchGroup()
+        for index in 0..<4 {
+            let queue = DispatchQueue(label: "serial.bridge.stress.\(index)", qos: .utility)
+            queue.async(group: group) {
+                for round in 0..<120 {
+                    bridge.accept(chunks[(index + round) % chunks.count])
+                    bridge.expireTailIfNeeded()
+                    if round % 31 == 0 { bridge.cancel() }
+                    if round % 47 == 0 { bridge.updateConfiguration(config) }
+                }
+            }
+        }
+        // 异步上下文不得阻塞等待 DispatchGroup：用 continuation 挂起直到全部 hammer 队列完成。
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            group.notify(queue: .global()) { continuation.resume() }
+        }
+        bridge.cancel()
+        XCTAssertFalse(bridge.isTransferActive, "并发压力后取消应清空活动会话")
+        XCTAssertFalse(bridge.isFilteringTail)
+    }
+
+    /// 串口写满失败（背压超时/端口关闭）必须立即中止会话并给出失败状态，而不是让对端空等。
+    @MainActor
+    func testSerialBridgeWriteFailureAbortsActiveSession() async throws {
+        var config = ZModemAutoConfiguration()
+        config.receiveDirectory = { FileManager.default.temporaryDirectory }
+        config.makeEngine = { _ in ZModemSerialOneShotEngine() }
+        var statuses: [String] = []
+        let bridge = ZModemSerialBridge(
+            writeToSerial: { _ in false },
+            onTerminal: { _ in },
+            onStatus: { statuses.append($0) },
+            configuration: config
+        )
+        bridge.accept(Data(ZModemStreamRouter.headerPrefix + [0x30]))
+        let failed = await waitUntil(8) {
+            statuses.contains { $0.contains("失败") && $0.contains("串口写入失败") }
+        }
+        XCTAssertTrue(failed, "写失败应中止会话并报告 status=\(statuses)")
+        XCTAssertFalse(bridge.isTransferActive)
+        bridge.cancel()
+    }
+
+    /// 引擎或对端挂起（长时间零读写）时停滞看门狗必须以失败收尾，会话不得无限等待。
+    @MainActor
+    func testSerialBridgeStallWatchdogFailsSilentSession() async throws {
+        var config = ZModemAutoConfiguration()
+        config.receiveDirectory = { FileManager.default.temporaryDirectory }
+        config.stallTimeout = 1
+        config.makeEngine = { _ in ZModemSerialHangingEngine() }
+        var statuses: [String] = []
+        let bridge = ZModemSerialBridge(
+            writeToSerial: { _ in true },
+            onTerminal: { _ in },
+            onStatus: { statuses.append($0) },
+            configuration: config
+        )
+        bridge.accept(Data(ZModemStreamRouter.headerPrefix + [0x30]))
+        let failed = await waitUntil(10) { statuses.contains { $0.contains("停滞") } }
+        XCTAssertTrue(failed, "静默会话应被停滞看门狗失败收尾 status=\(statuses)")
+        XCTAssertFalse(bridge.isTransferActive)
+        bridge.cancel()
+    }
+
+    /// 串口通道只使用自己的显式选择授权：无串口授权时远端 B01 不得借用其他窗格的授权启动引擎。
+    @MainActor
+    func testSerialSendDoesNotBorrowOtherPaneAuthorization() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("zserial-nograb-" + UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let otherFile = root.appendingPathComponent("other.bin")
+        try Data("OTHER-PANE".utf8).write(to: otherFile)
+        let otherPane = UUID()
+        ZModemSendSourceStore.shared.authorize(paneID: otherPane, file: otherFile, destination: "本地终端")
+        defer { ZModemSendSourceStore.shared.revoke(paneID: otherPane) }
+
+        let engineCounterLock = NSLock()
+        var engineCreations = 0
+        var statuses: [String] = []
+        var config = ZModemAutoConfiguration()
+        let serialChannelID = UUID()
+        config.sendAuthorization = { ZModemSendSourceStore.shared.authorization(for: serialChannelID, destination: "串口") }
+        config.makeEngine = { _ in
+            engineCounterLock.lock()
+            engineCreations += 1
+            engineCounterLock.unlock()
+            return ZModemSerialHangingEngine()
+        }
+        let bridge = ZModemSerialBridge(
+            writeToSerial: { _ in true },
+            onTerminal: { _ in },
+            onStatus: { statuses.append($0) },
+            configuration: config
+        )
+        // 远端 rz 请求接收文件：B01 引导头。
+        bridge.accept(Data(ZModemStreamRouter.headerPrefix + [0x31]))
+        let cancelled = await waitUntil(8) { statuses.contains { $0.contains("没有待发送文件") } }
+        XCTAssertTrue(cancelled, "串口无显式选择授权时应取消并提示 status=\(statuses)")
+        let creations = engineCounterLock.withLock { engineCreations }
+        XCTAssertEqual(creations, 0, "不得借用其他窗格授权启动引擎")
+        XCTAssertNotNil(ZModemSendSourceStore.shared.authorization(for: otherPane), "其他窗格的授权必须原样保留")
+        bridge.cancel()
+    }
+
+    /// 串口面板的文件选择只授权给串口通道本身；关闭面板即撤销待用授权。
+    @MainActor
+    func testSerialPanelSendFileSelectionIsScopedToSerialChannel() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("zserial-panel-" + UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let file = root.appendingPathComponent("panel-send.bin")
+        try Data("PANEL".utf8).write(to: file)
+
+        let controller = MXSerialPanelController()
+        var statuses: [String] = []
+        controller.onStatus = { statuses.append($0) }
+        controller.localFilePicker = { file }
+        controller.chooseSerialSendFile()
+        XCTAssertTrue(statuses.contains { $0.contains(file.lastPathComponent) },
+                      "选择后状态应提示文件名 status=\(statuses)")
+        let authorization = ZModemSendSourceStore.shared.authorization(for: controller.serialChannelIdentifier, destination: "串口")
+        XCTAssertNotNil(authorization, "所选文件应只授权给串口通道")
+        XCTAssertEqual(authorization?.file, file)
+        controller.panelWillClose()
+        XCTAssertNil(ZModemSendSourceStore.shared.authorization(for: controller.serialChannelIdentifier),
+                     "关闭面板应撤销串口通道的待用授权")
     }
 }

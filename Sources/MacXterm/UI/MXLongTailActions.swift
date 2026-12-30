@@ -519,7 +519,14 @@ public final class MXSerialPanelController: MXLongTailPanelController {
     private var zModemBridge: ZModemSerialBridge?
     private var zModemTimer: DispatchSourceTimer?
     private let zModemWriteQueue = DispatchQueue(label: "MacXterm.Serial.ZModemWrite", qos: .userInitiated)
+    /// 串口通道的稳定标识：发送授权只绑定到它，绝不借用其他终端窗格的授权。
+    private let serialChannelID = UUID()
+    /// 供测试断言串口通道授权归属；生产路径不读取。
+    var serialChannelIdentifier: UUID { serialChannelID }
     private let sendField = mxField("回环测试数据（可选）", width: 260)
+    private let zModemSendFileLabel = mxLabel("未选择发送文件", size: 11, color: MXTheme.palette.secondary)
+    /// 可注入的文件选择器（测试用）；nil 时走真实 NSOpenPanel。
+    var localFilePicker: (() -> URL?)?
     private let outputView = NSTextView()
     private let statusLabel = mxLabel("未打开设备", size: 11, color: MXTheme.palette.secondary)
     private lazy var openButton = mxButton("打开串口", target: self, action: #selector(openPort))
@@ -566,6 +573,9 @@ public final class MXSerialPanelController: MXLongTailPanelController {
                    mxLabel("流控", size: 11), flowPopup]),
             loopbackCheck,
             zModemCheck,
+            mxRow([mxLabel("ZModem 发送文件", size: 11),
+                   mxButton("选择…", target: self, action: #selector(chooseSerialSendFile)),
+                   zModemSendFileLabel]),
             mxRow([openButton, closeButton, sendField,
                    mxButton("发送", target: self, action: #selector(sendTest))]),
             scroll,
@@ -639,14 +649,27 @@ public final class MXSerialPanelController: MXLongTailPanelController {
             if zModemCheck.state == .on {
                 var autoConfig = ZModemAutoConfiguration()
                 autoConfig.receiveDirectory = { try ZModemAutoSession.defaultReceiveDirectory() }
-                autoConfig.sendAuthorization = { ZModemSendSourceStore.shared.firstValidAuthorization() }
+                // 发送文件必须由串口面板显式选择并只授权给串口通道本身；
+                // 不借用其他终端窗格的授权（firstValidAuthorization 的随机取用已移除）。
+                let channelID = serialChannelID
+                autoConfig.sendAuthorization = { ZModemSendSourceStore.shared.authorization(for: channelID, destination: "串口") }
                 autoConfig.commitSendAuthorization = { ZModemSendSourceStore.shared.consumeAuthorization($0) }
                 autoConfig.restoreSendAuthorization = { ZModemSendSourceStore.shared.restoreAuthorization($0) }
                 bridge = ZModemSerialBridge(
                     writeToSerial: { [weak self] data in
                         guard let self, let port = self.port else { return false }
                         // 在专用串行队列写满整帧，避免低波特率 EAGAIN 截断 ZMODEM 二进制或阻塞 UI。
-                        self.zModemWriteQueue.async { _ = port.writeAll(data) }
+                        self.zModemWriteQueue.async { [weak self] in
+                            guard port.writeAll(data) else {
+                                // 背压超时/端口已关闭：立即中止自动接管会话，不让对端空等到超时。
+                                // 仅当端口仍是当前打开的那个才生效，避免旧连接的写失败影响新会话。
+                                DispatchQueue.main.async {
+                                    guard let self, self.port === port else { return }
+                                    self.zModemBridge?.noteTransportWriteFailure()
+                                }
+                                return
+                            }
+                        }
                         return true
                     },
                     onTerminal: { [weak self] data in
@@ -702,6 +725,28 @@ public final class MXSerialPanelController: MXLongTailPanelController {
         stopZModemBridgeTimer()
         zModemBridge?.cancel()
         zModemBridge = nil
+        // 通道关闭即撤销串口通道的待用授权，避免遗留文件在之后被远端 rz 触发发送。
+        ZModemSendSourceStore.shared.revoke(paneID: serialChannelID)
+        zModemSendFileLabel.stringValue = "未选择发送文件"
+    }
+
+    /// 内部可见性供回归测试注入 localFilePicker 后直接调用。
+    @objc func chooseSerialSendFile() {
+        let selected: URL?
+        if let localFilePicker {
+            selected = localFilePicker()
+        } else {
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = false
+            panel.allowsMultipleSelection = false
+            selected = panel.runModal() == .OK ? panel.url : nil
+        }
+        guard let url = selected, url.isFileURL else { return }
+        // 只授权给串口通道本身（短期、一次性）；其他窗格/主机的授权不会被串口借用。
+        ZModemSendSourceStore.shared.authorize(paneID: serialChannelID, file: url, destination: "串口")
+        zModemSendFileLabel.stringValue = url.lastPathComponent
+        setStatus("已选择串口发送文件：\(url.lastPathComponent)（5 分钟内有效，对端 rz 触发后一次性消费）")
     }
 
     @objc private func closePort() {

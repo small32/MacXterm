@@ -886,6 +886,16 @@ public final class TermScreen {
 
     /// 把鼠标事件编码为终端转义序列；若应用未开启对应鼠标模式则返回 nil。
     public func encodeMouseEvent(_ event: TermMouseEvent) -> String? {
+        guard let data = encodeMouseEventData(event) else { return nil }
+        // X10 宽坐标的原始字节不是合法 UTF-8，字符串无法保真表示；
+        // 此时返回 nil 而不是替换字符，需要字节保真的调用方用 encodeMouseEventData。
+        return String(data: data, encoding: .utf8)
+    }
+
+    /// 鼠标事件的字节级编码；若应用未开启对应鼠标模式则返回 nil。
+    /// SGR/urxvt 模式是纯 ASCII；经典 X10 的坐标是原始字节（列/行最大 223，字节值可超过 127），
+    /// 经 UTF-8 字符串编码会拆成两字节并撕碎三字节帧，调用方必须按 Data 直接写入 PTY。
+    public func encodeMouseEventData(_ event: TermMouseEvent) -> Data? {
         guard mouseTracking != .off else { return nil }
         if mouseTracking == .click && event.kind == .move { return nil }
         // SGR 模式：\e[<btn;x;yM（按下）/ m（释放）
@@ -894,16 +904,17 @@ public final class TermScreen {
         if sgrMouseMode {
             let button = sgrButtonCode(event)
             let suffix: Character = (event.kind == .release) ? "m" : "M"
-            return "\u{1B}[<\(button);\(col);\(row)\(suffix)"
+            return Data("\u{1B}[<\(button);\(col);\(row)\(suffix)".utf8)
         }
         if urxvtMouseMode {
             let button = sgrButtonCode(event)
-            return "\u{1B}[\(button + 32);\(col);\(row)M"
+            return Data("\u{1B}[\(button + 32);\(col);\(row)M".utf8)
         }
-        // 经典 X10：\e[M <btn+32> <x+32> <y+32>
+        // 经典 X10：\e[M <btn+32> <x+32> <y+32>，坐标按原始字节约束（≤223 列/行）。
         let button = x10ButtonCode(event)
-        guard let b = UnicodeScalar(button + 32), let x = UnicodeScalar(col + 32), let y = UnicodeScalar(row + 32) else { return nil }
-        return "\u{1B}[M\(Character(b))\(Character(x))\(Character(y))"
+        guard button + 32 < 256, col + 32 < 256, row + 32 < 256 else { return nil }
+        return Data([0x1B, 0x5B, 0x4D,
+                     UInt8(button + 32), UInt8(col + 32), UInt8(row + 32)])
     }
 
     private func sgrButtonCode(_ event: TermMouseEvent) -> Int {

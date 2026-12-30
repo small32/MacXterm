@@ -259,8 +259,7 @@ public struct SessionService {
         }
     }
 
-    /// 异步 RDP 启动：certificatePrompt 非 nil 时先探测证书并按需弹窗；
-    /// 例外文件记住的主机+端口直接跳过校验。密码只在证书策略确定后读取。
+    /// 已记住的例外仍需探测并核对指纹；仅在证书策略确定后读取密码。
     public func startRDP(for path: SessionPath, credentials: CredentialStore,
                          executable: URL? = RDPClient.installedClient(),
                          certificatePrompt: RDPCertificatePrompt?,

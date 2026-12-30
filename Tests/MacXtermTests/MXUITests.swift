@@ -143,8 +143,7 @@ final class MXUITests: XCTestCase {
             "keybox-sm": NSSize(width: 16, height: 13),
             "circle": NSSize(width: 20, height: 20),
             "hometab": NSSize(width: 57, height: 22),
-            "plusbtn": NSSize(width: 34, height: 23),
-            "statusbar": NSSize(width: 1920, height: 24)
+            "plusbtn": NSSize(width: 34, height: 23)
         ]
         XCTAssertEqual(Set(MXAssets.names), Set(expected.keys))
         for name in MXAssets.names {
@@ -161,7 +160,7 @@ final class MXUITests: XCTestCase {
         XCTAssertNil(MXAssets.image(""))
         XCTAssertNil(MXAssets.image("nonexistent"))
         XCTAssertNil(MXAssets.image("STAR"))
-        XCTAssertNil(MXAssets.image("../statusbar"))
+        XCTAssertNil(MXAssets.image("../star"))
         let view = MXAssets.imageView("nonexistent", size: NSSize(width: 22, height: 22))
         XCTAssertNil(view.image)
         XCTAssertEqual(view.imageScaling, .scaleProportionallyDown)
@@ -170,6 +169,13 @@ final class MXUITests: XCTestCase {
         let valid = MXAssets.imageView("star", size: NSSize(width: 22, height: 22))
         XCTAssertNotNil(valid.image)
         XCTAssertEqual(valid.frame.size, NSSize(width: 22, height: 22))
+    }
+
+    func testApplicationIconLoadsWithExpectedPixelSize() throws {
+        // appicon.png 无 pHYs（72dpi），NSImage 的 point 尺寸与像素尺寸一致。
+        let image = try XCTUnwrap(MXAssets.applicationIcon)
+        XCTAssertTrue(image.isValid)
+        XCTAssertEqual(image.size, NSSize(width: 1024, height: 1024))
     }
 
     // MARK: - MXSessionTreeView
@@ -600,6 +606,10 @@ final class MXUITests: XCTestCase {
         let history = MXTransferHistory()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mx-transfer-" + UUID().uuidString)
         let file = dir.appendingPathComponent("a.bin")
+        // canReveal 只认可真实存在的本地文件：夹具必须真正落盘。
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? Data([1]).write(to: file)
+        defer { try? FileManager.default.removeItem(at: dir) }
         for i in 0..<35 {
             history.add(MXTransferRecord(direction: i == 0 ? .zmodemSend : .zmodemReceive,
                                          phase: i == 0 ? .failed : .completed,

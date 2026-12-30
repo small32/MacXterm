@@ -10,8 +10,10 @@ public enum RDPError: Error, Equatable {
 }
 
 /// 传给 FreeRDP 的证书策略；默认严格拒绝未登记证书。
+/// fingerprint 绑定用户已接受的证书指纹：FreeRDP 仍严格校验，仅放行该指纹。
 enum RDPCertificatePolicy {
-    case deny, ignore
+    case deny
+    case fingerprint(String)
 }
 
 /// 探测结果：拿到证书信息，或探测失败。
@@ -101,8 +103,17 @@ public final class RDPClient {
         }
         guard let user = endpoint.username, !user.trimmingCharacters(in: .whitespaces).isEmpty,
               user.rangeOfCharacter(from: .controlCharacters) == nil else { throw RDPError.invalidUsername }
+        let certificateArgument: String
+        switch certificate {
+        case .deny:
+            certificateArgument = "/cert:deny"
+        case .fingerprint(let fingerprint):
+            // FreeRDP 3.x 的 /cert 组合值：deny 打底，fingerprint 仅放行该指纹（单个参数，无冒号小写 hex）。
+            let hex = fingerprint.lowercased().filter { $0 != ":" && !$0.isWhitespace }
+            certificateArgument = "/cert:deny,fingerprint:sha256:\(hex)"
+        }
         return ["/v:\(address):\(endpoint.port)", "/u:\(user)", "/sec:nla",
-                certificate == .ignore ? "/cert:ignore" : "/cert:deny", "/from-stdin:force"]
+                certificateArgument, "/from-stdin:force"]
     }
 
     public init(endpoint: DesktopEndpoint, executable: URL? = RDPClient.installedClient(),
@@ -111,7 +122,7 @@ public final class RDPClient {
         process = try Self.spawn(executable: executable, arguments: arguments, password: password)
     }
 
-    /// 交互连接先确定策略，再读取密码；已记住的例外不再探测或提示。
+    /// 交互连接先确定策略，再读取密码；已记住的例外仍探测核对指纹，指纹命中不再提示。
     public convenience init(endpoint: DesktopEndpoint, executable: URL? = RDPClient.installedClient(),
                 certificatePrompt: RDPCertificatePrompt?, exceptions: RDPCertificateExceptions? = nil,
                 password: () throws -> String) async throws {
@@ -134,30 +145,23 @@ public final class RDPClient {
         let exceptions = exceptions ?? (certificatePrompt == nil ? nil : RDPCertificateExceptions())
         if let exceptions, exceptions.isSkipped(host: endpoint.host, port: endpoint.port) {
             // 例外绑定证书指纹：仍先匿名探测当前证书，防止服务器换证书后静默沿用旧例外。
-            // 探测不可达时保留离线回退（直接按已记住的例外启动）；探测到指纹变更则清除旧例外并重新提示。
-            // 只把“探测不可达”当离线回退；例外文件写盘失败或用户拒绝必须照常抛出，不能绕过证书校验。
-            var info: RDPCertificateInfo?
-            do {
-                info = try await Self.probeCertificate(host: endpoint.host, port: endpoint.port,
-                                                       anchorDER: trustedRootDER)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                policy = .ignore
-            }
-            if let info {
-                if info.trusted || exceptions.matches(host: endpoint.host, port: endpoint.port,
-                                                      fingerprint: info.sha256Fingerprint) {
-                    policy = .ignore
-                } else {
-                    try exceptions.reset(host: endpoint.host, port: endpoint.port)
-                    guard let certificatePrompt else { throw RDPError.certificateRejected }
-                    guard await certificatePrompt(info) else { throw RDPError.certificateRejected }
-                    try Task.checkCancellation()
-                    try exceptions.skip(host: endpoint.host, port: endpoint.port,
-                                        fingerprint: info.sha256Fingerprint)
-                    policy = .ignore
-                }
+            // 探测失败必须停止连接，不得按旧例外离线回退；受信证书走严格校验。
+            // 例外文件写盘失败或用户拒绝必须照常抛出，不能绕过证书校验。
+            let info = try await Self.probeCertificate(host: endpoint.host, port: endpoint.port,
+                                                        anchorDER: trustedRootDER)
+            if info.trusted {
+                policy = .deny
+            } else if exceptions.matches(host: endpoint.host, port: endpoint.port,
+                                         fingerprint: info.sha256Fingerprint) {
+                policy = .fingerprint(info.sha256Fingerprint)
+            } else {
+                try exceptions.reset(host: endpoint.host, port: endpoint.port)
+                guard let certificatePrompt else { throw RDPError.certificateRejected }
+                guard await certificatePrompt(info) else { throw RDPError.certificateRejected }
+                try Task.checkCancellation()
+                try exceptions.skip(host: endpoint.host, port: endpoint.port,
+                                    fingerprint: info.sha256Fingerprint)
+                policy = .fingerprint(info.sha256Fingerprint)
             }
         } else if let certificatePrompt {
             let info = try await Self.probeCertificate(host: endpoint.host, port: endpoint.port,
@@ -167,7 +171,7 @@ public final class RDPClient {
                 try Task.checkCancellation()
                 try exceptions?.skip(host: endpoint.host, port: endpoint.port,
                                      fingerprint: info.sha256Fingerprint)
-                policy = .ignore
+                policy = .fingerprint(info.sha256Fingerprint)
             }
         }
         try Task.checkCancellation()

@@ -255,6 +255,9 @@ public final class RemoteSftpClient: SftpClientProtocol {
     /// 系统 ssh 回退（RSA 私钥、ssh-agent、bcrypt 加密私钥）的主机密钥确认闭包，入参为首选主机密钥的 SHA256 指纹。
     /// 确认通过后只信任并写入这一个密钥。未设置时按 hostKeyPolicy 处理：acceptAny 接受首个，pinned 必须命中首个密钥，custom 拒绝。
     public var hostKeyConfirmation: ((String) -> Bool)?
+    /// 系统回退链中跳板机的主机密钥确认：入参为单跳结构（真实 host/port/user 与首选密钥），
+    /// 供面板展示真实跳板身份；未设置时跳板按 hostKeyPolicy 处理。
+    public var hostKeyJumpConfirmation: ((SystemSSHSupport.SystemSSHHostKeyConfirmationHop) -> Bool)?
 
     private let sshConnection: SSHConnection?
     private var ownedConnection: SSHConnection?
@@ -264,6 +267,8 @@ public final class RemoteSftpClient: SftpClientProtocol {
     private var sandbox: SFTPChannel?
     private var processTransport: SftpProcessTransport?
     private var connectedFlag = false
+    /// 连接会话标识：每次成功建连随机生成、断开清空；SFTP 传输记录用它区分不同连接上的同名路径。
+    private var connectionIDValue: UUID?
     private let connectionLock = NSLock()
     private var nextRequestID: UInt32 = 1
     private let stateQueue = DispatchQueue(label: "macxterm.sftp.state")
@@ -291,6 +296,14 @@ public final class RemoteSftpClient: SftpClientProtocol {
         processTransport = connectedTransport
         sandbox = SFTPChannel(eventLoop: nil, channel: nil, handler: nil, process: connectedTransport)
         connectedFlag = true
+        connectionIDValue = UUID()
+    }
+
+    /// 当前连接会话标识；未连接时为 nil。重试等安全校验用它确认仍是原连接。
+    public var connectionID: UUID? {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
+        return connectionIDValue
     }
 
     /// 复用已经建立并认证完成的 SSH 连接。
@@ -330,8 +343,8 @@ public final class RemoteSftpClient: SftpClientProtocol {
             let method = try makeAuthMethod()
             let sshConfig = SSHConfig(host: config.host, port: config.port, user: config.user,
                                       authMethod: method, timeout: connectTimeout)
-            if SystemSSHSupport.systemSSHAuthentication(for: method) != nil {
-                try await connectViaSystemSSH(sshConfig: sshConfig)
+            if let plan = SystemSSHSupport.systemSSHAuthentication(for: method) {
+                try await connectViaSystemSSH(sshConfig: sshConfig, plan: plan)
                 return
             }
         }
@@ -401,6 +414,7 @@ public final class RemoteSftpClient: SftpClientProtocol {
             self.eventLoop = channel.eventLoop
             self.sandbox = sandbox
             connectedFlag = true
+            connectionIDValue = UUID()
         }
     }
 
@@ -408,6 +422,7 @@ public final class RemoteSftpClient: SftpClientProtocol {
         cancel()
         connectionLock.lock()
         connectedFlag = false
+        connectionIDValue = nil
         let channel = childChannel
         childChannel = nil
         handler = nil
@@ -427,20 +442,22 @@ public final class RemoteSftpClient: SftpClientProtocol {
     }
 
     /// 系统 ssh 回退连接：ssh-keyscan 取主机密钥 → 用户确认指纹 → 启动 `ssh -s <host> sftp`。
-    private func connectViaSystemSSH(sshConfig: SSHConfig) async throws {
-        let material = try await SystemSSHSupport.prepareHostKeys(
-            config: sshConfig,
-            confirmation: { [self] display in confirmSystemHostKeyDisplay(display) },
-            keySelection: { [self] host, port, keys in
-                if host == sshConfig.host && port == sshConfig.port {
-                    // 与原逻辑一致：只信任首选密钥，不信任同批未确认的其他算法。
+    private func connectViaSystemSSH(sshConfig: SSHConfig, plan: SystemSSHAuthPlan) async throws {
+        let material: SystemSSHSupport.SystemSSHHostKeyMaterial
+        do {
+            material = try await SystemSSHSupport.prepareGroupedHostKeys(
+                config: sshConfig,
+                authPlan: plan,
+                confirmation: { [self] hop in confirmSystemHostKeyHop(hop) },
+                keySelection: { [self] _, _, keys in
+                    // 目标主机与 ProxyJump 跳板机同策略：只信任首选密钥，不信任同批未确认的其他算法。
                     guard let preferred = preferredSystemSSHHostKey(keys) else { throw SftpError.hostKeyRejected }
                     return [preferred]
-                }
-                // ProxyJump 跳板机：白名单路径下按同样策略确认跳板机密钥。
-                guard let preferred = preferredSystemSSHHostKey(keys) else { throw SftpError.hostKeyRejected }
-                return [preferred]
-            })
+                })
+        } catch let error as SSHError where error == .hostKeyRejected {
+            // 面板与调用方按 SftpError 判定主机密钥被拒绝；系统回退内部错误必须映射回同一契约。
+            throw SftpError.hostKeyRejected
+        }
         guard let trustedKey = material.entries.first?.keys.first else {
             SystemSSHSupport.cleanupHostKeyMaterial(material)
             throw SftpError.hostKeyRejected
@@ -459,55 +476,53 @@ public final class RemoteSftpClient: SftpClientProtocol {
             self.processTransport = transport
             self.sandbox = sandbox
             connectedFlag = true
+            connectionIDValue = UUID()
         }
     }
 
-    /// 选定唯一受信任的主机密钥：确认闭包只看到首选密钥的指纹，确认后也只用它；
-    /// pinned 策略只在 keyscan 返回的密钥里挑选指纹命中的那一个；custom 无法取得 NIOSSH 公钥，拒绝。
-    func confirmSystemHostKeyDisplay(_ display: String) -> Bool {
-        guard !display.isEmpty else { return false }
-        if let confirmation = hostKeyConfirmation {
-            if Thread.isMainThread { return confirmation(display) }
-            var result = false
-            DispatchQueue.main.sync { result = confirmation(display) }
-            return result
+    /// 逐跳确认主机密钥：最终目标走 hostKeyConfirmation 的单指纹契约，跳板走 hostKeyJumpConfirmation
+    /// （携带真实 host/port/user，绝不从展示文案反向解析身份）；未设置回调时按 hostKeyPolicy 判定。
+    /// keySelection 已把每跳收敛为唯一首选密钥；custom 无法取得 NIOSSH 公钥，拒绝。
+    func confirmSystemHostKeyHop(_ hop: SystemSSHSupport.SystemSSHHostKeyConfirmationHop) -> Bool {
+        guard !hop.keys.isEmpty else { return false }
+        switch hop.role {
+        case .finalTarget:
+            if let confirmation = hostKeyConfirmation {
+                // 确认回调的契约是展示首选指纹本身（默认弹窗模板把入参直接拼进指纹文案）。
+                return hop.keys.allSatisfy { key in confirmOnMain { confirmation(key.fingerprint) } }
+            }
+        case .jump:
+            if let confirmation = hostKeyJumpConfirmation {
+                return confirmOnMain { confirmation(hop) }
+            }
         }
-        // 未设置确认回调时：acceptAny 自动放行；pinned 需展示的全部指纹命中白名单后才放行；custom 拒绝。
         switch hostKeyPolicy {
         case .acceptAny:
             return true
         case .pinned(let fingerprints):
-            let displayed = display.split(separator: "\n").compactMap { line -> String? in
-                line.split(separator: " ").last.map(String.init)
-            }
-            return !displayed.isEmpty && displayed.allSatisfy { fingerprints.contains($0) }
+            return hop.keys.allSatisfy { fingerprints.contains($0.fingerprint) }
         case .custom:
             return false
         }
     }
 
+    /// 确认闭包可能弹出 NSAlert，必须同步切到主线程执行。
+    private func confirmOnMain(_ body: () -> Bool) -> Bool {
+        if Thread.isMainThread { return body() }
+        var approved = false
+        DispatchQueue.main.sync { approved = body() }
+        return approved
+    }
+
     private func preferredSystemSSHHostKey(_ keys: [HostKeyLine]) -> HostKeyLine? {
         guard let first = keys.first else { return nil }
+        // 设置了交互确认回调时首选密钥交由用户逐跳确认决定（面板 .custom 策略不走 NIOSSH 校验）；
+        // 未设置回调时才按策略筛选：pinned 必须命中首选密钥，custom 拒绝。
+        if hostKeyConfirmation != nil || hostKeyJumpConfirmation != nil { return first }
         switch hostKeyPolicy {
         case .acceptAny: return first
         case .pinned(let fingerprints): return fingerprints.contains(first.fingerprint) ? first : nil
         case .custom: return nil
-        }
-    }
-
-    private func selectSystemSSHHostKey(_ keys: [HostKeyLine]) -> HostKeyLine? {
-        guard let first = keys.first else { return nil }
-        if let confirmation = hostKeyConfirmation {
-            return confirmation(first.fingerprint) ? first : nil
-        }
-        switch hostKeyPolicy {
-        case .acceptAny:
-            return first
-        case .pinned(let fingerprints):
-            // 只接受 pin 命中首选密钥的情形：仅写入选定密钥后，ssh 的算法协商可能选不中非首选的 pinned 密钥。
-            return fingerprints.contains(first.fingerprint) ? first : nil
-        case .custom:
-            return nil
         }
     }
 

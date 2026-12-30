@@ -300,15 +300,21 @@ public final class MXSSHReconnectController: @unchecked Sendable {
 
         let material: SystemSSHSupport.SystemSSHHostKeyMaterial
         if try SystemSSHSupport.resolvedTargetIfOptedIn(config: config) != nil {
-            // 分组确认：跳板机与最终目标分别列出地址与 SHA-256 指纹，避免多跳时混成一段。
-            material = try await SystemSSHSupport.prepareGroupedHostKeys(config: config) { [self] confirmation in
-                let cacheKey = "optin:\(confirmation.flatText)"
+            // 逐跳确认：每跳单独弹窗（含身份与目标）；缓存按 host:port:fingerprint 逐密钥登记，
+            // 全部指纹已缓存时不再弹窗。任一跳拒绝即中断链式取密钥并清理临时文件。
+            material = try await SystemSSHSupport.prepareGroupedHostKeys(config: config, authPlan: plan) { [self] hop in
+                let cacheKeys = hop.keys.map {
+                    Self.approvedFingerprintCacheKey(host: hop.host, port: hop.port, fingerprint: $0.fingerprint)
+                }
                 lock.lock()
-                let cached = approvedFingerprints.contains(cacheKey)
+                let allCached = !cacheKeys.isEmpty && cacheKeys.allSatisfy { approvedFingerprints.contains($0) }
                 lock.unlock()
-                if cached { return true }
-                guard confirmSystemHostKeyDisplay(confirmation.displayText, gen: gen) else { return false }
-                lock.lock(); approvedFingerprints.insert(cacheKey); lock.unlock()
+                if allCached { return true }
+                guard confirmSystemHostKeyDisplay(hop.displayText, gen: gen) else { return false }
+                guard isCurrent(gen) else { return false }
+                lock.lock()
+                for key in cacheKeys { approvedFingerprints.insert(key) }
+                lock.unlock()
                 return true
             }
         } else {
@@ -397,9 +403,14 @@ public final class MXSSHReconnectController: @unchecked Sendable {
         return isCurrent(gen) && approved
     }
 
+    /// 指纹批准缓存键：包含主机、端口与指纹；opt-in 链式路径与直扫路径共用同一格式。
+    static func approvedFingerprintCacheKey(host: String, port: UInt16, fingerprint: String) -> String {
+        "\(host):\(port):\(fingerprint)"
+    }
+
     private func confirmSystemHostKeys(_ hostKeys: [HostKeyLine], gen: UInt64) -> Bool {
         guard isCurrent(gen), !hostKeys.isEmpty else { return false }
-        let cacheKeys = hostKeys.map { "\(config.host):\(config.port):\($0.fingerprint)" }
+        let cacheKeys = hostKeys.map { Self.approvedFingerprintCacheKey(host: config.host, port: config.port, fingerprint: $0.fingerprint) }
         lock.lock()
         let allCached = cacheKeys.allSatisfy { approvedFingerprints.contains($0) }
         lock.unlock()
@@ -431,7 +442,7 @@ public final class MXSSHReconnectController: @unchecked Sendable {
 
     private func confirmHostKey(_ fingerprint: String, gen: UInt64) -> Bool {
         guard isCurrent(gen) else { return false }
-        let key = "\(config.host):\(config.port):\(fingerprint)"
+        let key = Self.approvedFingerprintCacheKey(host: config.host, port: config.port, fingerprint: fingerprint)
         lock.lock()
         let cached = approvedFingerprints.contains(key)
         lock.unlock()

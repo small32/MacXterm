@@ -138,6 +138,94 @@ final class SSHConfigWhitelistTests: XCTestCase {
         XCTAssertEqual(sftpArgs[1], configURL.path)
         XCTAssertTrue(sftpArgs.contains(SSHConfigWhitelist.finalHostAlias))
     }
+
+    /// 用真实 `ssh -G` 核实临时配置的每跳身份解析：最终身份不得全局继承给跳板，
+    /// 未显式配置身份的跳板只得到 none（禁止默认身份），直连目标不受影响。
+    func testProxyJumpTempConfigIdentityIsolationVerifiedBySSHG() throws {
+        guard FileManager.default.isExecutableFile(atPath: "/usr/bin/ssh") else {
+            throw XCTSkip("需要 /usr/bin/ssh 核实 ssh -G 解析")
+        }
+        let b64 = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let line = HostKeyLine(keyType: "ssh-ed25519", base64: b64,
+            blob: Data(base64Encoded: b64)!, fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        let knownHosts = try SystemSSHSupport.makeTemporaryKnownHosts(entries: [("10.0.0.3", 2203, [line])])
+        defer { SystemSSHSupport.removeTemporaryKnownHosts(knownHosts) }
+
+        func identities(in config: URL, for host: String) throws -> [String] {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            proc.arguments = ["-G", "-F", config.path, host]
+            let out = Pipe()
+            proc.standardOutput = out
+            proc.standardError = Pipe()
+            try proc.run()
+            proc.waitUntilExit()
+            XCTAssertEqual(proc.terminationStatus, 0)
+            let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            return text.split(separator: "\n").compactMap { rawLine in
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                guard trimmed.hasPrefix("identityfile ") else { return nil }
+                return String(trimmed.dropFirst("identityfile ".count))
+            }
+        }
+        func assertNoDefaultIdentity(_ identities: [String], _ label: String) {
+            for identity in identities {
+                XCTAssertFalse(identity.contains(".ssh/id"), "\(label) 必须禁止默认用户身份：\(identity)")
+            }
+        }
+
+        // 场景一：跳板与最终目标都有显式 IdentityFile。
+        let resolved = try SSHConfigWhitelist.resolve(host: "final.test", user: "app", port: 22, configText: """
+        Host bastion
+            HostName 10.0.0.9
+            Port 2222
+            User jumpuser
+            IdentityFile /tmp/mx-bastion-key
+
+        Host final.test
+            HostName 10.0.0.3
+            Port 2203
+            User app
+            IdentityFile /tmp/mx-final-key
+            ProxyJump jumpuser@bastion
+        """)
+        let config = try SSHConfigWhitelist.makeTemporaryConfig(resolved: resolved, knownHostsURL: knownHosts)
+        defer { SSHConfigWhitelist.removeTemporaryConfig(config) }
+        let text = try String(contentsOf: config, encoding: .utf8)
+        // 旧缺陷形态：最终身份被写入 Host * 全局块（会连带泄漏给跳板）——必须不存在。
+        XCTAssertFalse(text.contains("Host *\n    IdentityFile /tmp/mx-final-key"),
+                       "最终身份不得写入 Host * 全局块")
+        let finalIdentities = try identities(in: config, for: SSHConfigWhitelist.finalHostAlias)
+        XCTAssertTrue(finalIdentities.contains("/tmp/mx-final-key"))
+        XCTAssertFalse(finalIdentities.contains("/tmp/mx-bastion-key"))
+        assertNoDefaultIdentity(finalIdentities, "最终目标")
+        let bastionIdentities = try identities(in: config, for: "bastion")
+        XCTAssertTrue(bastionIdentities.contains("/tmp/mx-bastion-key"))
+        XCTAssertFalse(bastionIdentities.contains("/tmp/mx-final-key"), "最终身份不得泄漏给跳板")
+        assertNoDefaultIdentity(bastionIdentities, "跳板")
+
+        // 场景二：跳板无显式 IdentityFile——ssh -G 只解析出 none（无默认身份、无最终身份）。
+        let resolvedNoBastionIdentity = try SSHConfigWhitelist.resolve(host: "final.test", user: "app", port: 22, configText: """
+        Host bastion
+            HostName 10.0.0.9
+            Port 2222
+
+        Host final.test
+            HostName 10.0.0.3
+            Port 2203
+            IdentityFile /tmp/mx-final-key
+            ProxyJump bastion
+        """)
+        let configWithoutBastionIdentity = try SSHConfigWhitelist.makeTemporaryConfig(
+            resolved: resolvedNoBastionIdentity, knownHostsURL: knownHosts)
+        defer { SSHConfigWhitelist.removeTemporaryConfig(configWithoutBastionIdentity) }
+        let bareBastionIdentities = try identities(in: configWithoutBastionIdentity, for: "bastion")
+        XCTAssertEqual(bareBastionIdentities, ["none"], "无显式身份的跳板只应得到 none")
+        let finalIdentitiesWithoutBastion = try identities(in: configWithoutBastionIdentity,
+                                                           for: SSHConfigWhitelist.finalHostAlias)
+        XCTAssertTrue(finalIdentitiesWithoutBastion.contains("/tmp/mx-final-key"))
+        assertNoDefaultIdentity(finalIdentitiesWithoutBastion, "最终目标（场景二）")
+    }
 }
 
 

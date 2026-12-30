@@ -193,6 +193,27 @@ final class RDPCertificateTests: XCTestCase {
         return url
     }
 
+    /// openssl 独立计算夹具证书的 SHA256 指纹（小写冒号分隔）。
+    private func certificateFingerprint(_ pem: String) throws -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        p.arguments = ["x509", "-in", pem, "-noout", "-fingerprint", "-sha256"]
+        let out = Pipe()
+        p.standardOutput = out; p.standardError = FileHandle.nullDevice
+        try p.run()
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { XCTFail("openssl 指纹计算失败"); return "" }
+        return (String(decoding: data, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: "=", maxSplits: 1).last.map(String.init) ?? "").lowercased()
+    }
+
+    /// 用户接受例外后 FreeRDP 应收到的指纹绑定参数（单个组合参数）。
+    private func boundCertArgument(_ fingerprint: String) -> String {
+        "/cert:deny,fingerprint:sha256:" + fingerprint.filter { $0 != ":" }
+    }
+
     private func waitExit(_ client: RDPClient) {
         let deadline = ContinuousClock.now + .seconds(5)
         while client.isRunning && ContinuousClock.now < deadline { Thread.sleep(forTimeInterval: 0.01) }
@@ -317,16 +338,17 @@ final class RDPCertificateTests: XCTestCase {
         assertProbeConnection(fixtureConnection(dir, 1))
     }
 
-    func testPromptSkipRemembersExceptionAndUsesIgnore() async throws {
+    func testPromptSkipRemembersExceptionAndBindsFingerprint() async throws {
         let dir = try tempDir("skip")
         defer { try? FileManager.default.removeItem(atPath: dir) }
         try certificates(dir: dir)
         let port = try freePort()
         let server = try startRDPFixture(dir: dir, port: port, mode: .normal)
         defer { stopRDPFixture(server) }
+        let certArg = boundCertArgument(try certificateFingerprint(dir + "/server.pem"))
         let store = RDPCertificateExceptions(url: URL(fileURLWithPath: dir)
             .appendingPathComponent("rdp-certificate-exceptions.json"))
-        let client = try fakeClient(dir: dir, host: "127.0.0.1", port: port, certArg: "/cert:ignore")
+        let client = try fakeClient(dir: dir, host: "127.0.0.1", port: port, certArg: certArg)
         let asked = Flag()
         let box = InfoBox()
         let first = try await RDPClient(endpoint: try endpoint(host: "127.0.0.1", port: port),
@@ -343,15 +365,16 @@ final class RDPCertificateTests: XCTestCase {
         XCTAssertFalse(seen?.trusted ?? true)
         XCTAssertTrue(store.isSkipped(host: "127.0.0.1", port: port))
         assertProbeConnection(fixtureConnection(dir, 0))
-        // 例外已记住：不探测、不提示，直接 /cert:ignore。
+        // 例外已记住：仍探测核对指纹（一致不再提示），以指纹绑定参数启动。
         let second = try await RDPClient(endpoint: try endpoint(host: "127.0.0.1", port: port),
                                          executable: client,
                                          certificatePrompt: { _ in
-                                             XCTFail("已记住例外时不应再提示"); return false
+                                             XCTFail("已记住例外且指纹一致时不应再提示"); return false
                                          },
                                          exceptions: store, password: { "test value" })
         waitExit(second)
         XCTAssertEqual(second.exitStatus, 0)
+        assertProbeConnection(fixtureConnection(dir, 1))
     }
 
     func testChangedCertificateFingerprintInvalidatesRememberedException() async throws {
@@ -365,8 +388,9 @@ final class RDPCertificateTests: XCTestCase {
         defer { stopRDPFixture(serverA) }
         let store = RDPCertificateExceptions(url: URL(fileURLWithPath: dirA)
             .appendingPathComponent("rdp-certificate-exceptions.json"))
-        let clientA = try fakeClient(dir: dirA, host: "127.0.0.1", port: port, certArg: "/cert:ignore")
         let infoA = try await RDPClient.probeCertificate(host: "127.0.0.1", port: port)
+        let clientA = try fakeClient(dir: dirA, host: "127.0.0.1", port: port,
+                                     certArg: boundCertArgument(infoA.sha256Fingerprint))
         let first = try await RDPClient(endpoint: try endpoint(host: "127.0.0.1", port: port),
                                         executable: clientA,
                                         certificatePrompt: { _ in true },
@@ -381,7 +405,8 @@ final class RDPCertificateTests: XCTestCase {
         defer { stopRDPFixture(serverB) }
         let infoB = try await RDPClient.probeCertificate(host: "127.0.0.1", port: port)
         XCTAssertNotEqual(infoA.sha256Fingerprint, infoB.sha256Fingerprint, "两次生成的测试证书指纹应不同")
-        let clientB = try fakeClient(dir: dirB, host: "127.0.0.1", port: port, certArg: "/cert:ignore")
+        let clientB = try fakeClient(dir: dirB, host: "127.0.0.1", port: port,
+                                     certArg: boundCertArgument(infoB.sha256Fingerprint))
         let asked = Flag()
         do {
             _ = try await RDPClient(endpoint: try endpoint(host: "127.0.0.1", port: port),
@@ -444,7 +469,7 @@ final class RDPCertificateTests: XCTestCase {
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: roDir.path) }
         let store = RDPCertificateExceptions(url: url)
         XCTAssertTrue(store.isSkipped(host: "127.0.0.1", port: port))
-        let client = try fakeClient(dir: dir, host: "127.0.0.1", port: port, certArg: "/cert:ignore")
+        let client = try fakeClient(dir: dir, host: "127.0.0.1", port: port, certArg: "/cert:deny")
         do {
             _ = try await RDPClient(endpoint: try endpoint(host: "127.0.0.1", port: port),
                                     executable: client,
@@ -453,7 +478,7 @@ final class RDPCertificateTests: XCTestCase {
                                         return false
                                     },
                                     exceptions: store, password: { "test value" })
-            XCTFail("例外写盘失败时不得启动 /cert:ignore")
+            XCTFail("例外写盘失败时不得启动客户端")
         } catch {
             XCTAssertTrue(error is CocoaError || error is POSIXError)
         }
@@ -468,7 +493,7 @@ final class RDPCertificateTests: XCTestCase {
         defer { stopRDPFixture(server) }
         let store = RDPCertificateExceptions(url: URL(fileURLWithPath: dir)
             .appendingPathComponent("rdp-certificate-exceptions.json"))
-        let client = try fakeClient(dir: dir, host: "127.0.0.1", port: port, certArg: "/cert:ignore")
+        let client = try fakeClient(dir: dir, host: "127.0.0.1", port: port, certArg: "/cert:deny")
         let asked = Flag()
         do {
             _ = try await RDPClient(endpoint: try endpoint(host: "127.0.0.1", port: port),
@@ -528,7 +553,7 @@ final class RDPCertificateTests: XCTestCase {
         defer { stopRDPFixture(server) }
         let store = RDPCertificateExceptions(url: URL(fileURLWithPath: dir)
             .appendingPathComponent("rdp-certificate-exceptions.json"))
-        let client = try fakeClient(dir: dir, host: "127.0.0.1", port: port, certArg: "/cert:ignore")
+        let client = try fakeClient(dir: dir, host: "127.0.0.1", port: port, certArg: "/cert:deny")
         do {
             _ = try await RDPClient(endpoint: try endpoint(host: "127.0.0.1", port: port),
                                     executable: client,
@@ -555,7 +580,7 @@ final class RDPCertificateTests: XCTestCase {
         defer { stopRDPFixture(server) }
         let store = RDPCertificateExceptions(url: URL(fileURLWithPath: dir)
             .appendingPathComponent("rdp-certificate-exceptions.json"))
-        let client = try fakeClient(dir: dir, host: "127.0.0.1", port: port, certArg: "/cert:ignore")
+        let client = try fakeClient(dir: dir, host: "127.0.0.1", port: port, certArg: "/cert:deny")
         do {
             _ = try await RDPClient(endpoint: try endpoint(host: "127.0.0.1", port: port),
                                     executable: client,
@@ -584,12 +609,12 @@ final class RDPCertificateTests: XCTestCase {
         XCTAssertEqual(session.exitStatus, 0)
     }
 
-    func testSessionServiceAsyncStartRDPSkipsProbeWithException() async throws {
-        let dir = try tempDir("service")
+    func testRememberedExceptionWithUnreachableServerStopsConnection() async throws {
+        let dir = try tempDir("service-fail")
         defer { try? FileManager.default.removeItem(atPath: dir) }
-        // 例外命中时即使没有监听者，也应直接启动客户端。
-        let port = try freePort()
-        let client = try fakeClient(dir: dir, host: "127.0.0.1", port: port, certArg: "/cert:ignore")
+        // 例外已记住但探测不可达：必须停止，不得离线回退启动客户端。
+        let port = try freePort() // 无监听者，握手立即失败。
+        let client = try fakeClient(dir: dir, host: "127.0.0.1", port: port, certArg: "/cert:deny")
         let path = SessionPath(["b", "demo"])
         var service = SessionService()
         service.store.add(Session(path: path, name: "demo", kind: .rdp,
@@ -599,11 +624,66 @@ final class RDPCertificateTests: XCTestCase {
         let store = RDPCertificateExceptions(url: URL(fileURLWithPath: dir)
             .appendingPathComponent("rdp-certificate-exceptions.json"))
         try store.skip(host: "127.0.0.1", port: port, fingerprint: "aa:bb")
+        do {
+            _ = try await service.startRDP(for: path, credentials: creds, executable: client,
+                                             certificatePrompt: { _ in
+                                                 XCTFail("探测失败时不应提示"); return false
+                                             },
+                                             exceptions: RDPCertificateExceptions(url: store.url))
+            XCTFail("探测不可达时必须抛出 certificateProbeFailed")
+        } catch {
+            XCTAssertEqual(error as? RDPError, .certificateProbeFailed)
+        }
+    }
+
+    func testSessionServiceAsyncStartRDPBindsRememberedFingerprint() async throws {
+        let dir = try tempDir("service-bind")
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        try certificates(dir: dir)
+        let port = try freePort()
+        let server = try startRDPFixture(dir: dir, port: port, mode: .normal)
+        defer { stopRDPFixture(server) }
+        let fingerprint = try certificateFingerprint(dir + "/server.pem")
+        let client = try fakeClient(dir: dir, host: "127.0.0.1", port: port, certArg: boundCertArgument(fingerprint))
+        let path = SessionPath(["b", "demo"])
+        var service = SessionService()
+        service.store.add(Session(path: path, name: "demo", kind: .rdp,
+                                  conn: ConnectionParams(host: "127.0.0.1", port: port, user: "user")))
+        let creds = MemoryCredentialStore()
+        try creds.setSecret("test value", kind: .password, forSession: path.key)
+        let store = RDPCertificateExceptions(url: URL(fileURLWithPath: dir)
+            .appendingPathComponent("rdp-certificate-exceptions.json"))
+        try store.skip(host: "127.0.0.1", port: port, fingerprint: fingerprint)
+        // 指纹一致：不提示，直接以指纹绑定参数启动。
         let session = try await service.startRDP(for: path, credentials: creds, executable: client,
                                                  certificatePrompt: { _ in
-                                                     XCTFail("已记住例外时不应提示"); return false
+                                                     XCTFail("指纹一致时不应提示"); return false
                                                  },
                                                  exceptions: RDPCertificateExceptions(url: store.url))
+        waitExit(session)
+        XCTAssertEqual(session.exitStatus, 0)
+    }
+
+    func testRememberedExceptionWithTrustedCertificateStaysStrict() async throws {
+        let dir = try tempDir("trusted")
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        try certificates(dir: dir)
+        let port = try freePort()
+        let server = try startRDPFixture(dir: dir, port: port, mode: .normal)
+        defer { stopRDPFixture(server) }
+        let store = RDPCertificateExceptions(url: URL(fileURLWithPath: dir)
+            .appendingPathComponent("rdp-certificate-exceptions.json"))
+        // 旧例外指纹与当前证书不符，但证书受信：严格 /cert:deny，不提示、不按例外降级。
+        try store.skip(host: "127.0.0.1", port: port, fingerprint: "aa:bb")
+        let client = try fakeClient(dir: dir, host: "127.0.0.1", port: port, certArg: "/cert:deny")
+        let anchor = try Data(contentsOf: URL(fileURLWithPath: dir + "/ca.der"))
+        let session = try await RDPClient(endpoint: try endpoint(host: "127.0.0.1", port: port),
+                                          executable: client,
+                                          certificatePrompt: { _ in
+                                              XCTFail("受信证书不应提示"); return false
+                                          },
+                                          exceptions: store, trustedRootDER: anchor,
+                                          password: { "test value" })
         waitExit(session)
         XCTAssertEqual(session.exitStatus, 0)
     }

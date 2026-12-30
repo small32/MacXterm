@@ -694,7 +694,9 @@ public final class MXTerminalView: NSView {
                 copySelection()
                 return
             default:
-                break
+                // 未实现的 ⌘ 快捷键（⌘A、⌘F 等）直接消费；
+                // 漏发裸字符到 PTY 等价于用户未按 ⌘ 时敲了该字符。
+                return
             }
         }
         clearSelection()
@@ -728,8 +730,8 @@ public final class MXTerminalView: NSView {
         window?.makeFirstResponder(self)
         clearSelection()
         let position = cellPosition(from: convert(event.locationInWindow, from: nil))
-        if let encoded = screen.encodeMouseEvent(TermMouseEvent(kind: .press, button: .left, col: position.col, row: position.row)) {
-            sendUserInput(Data(encoded.utf8))
+        if let encoded = screen.encodeMouseEventData(TermMouseEvent(kind: .press, button: .left, col: position.col, row: position.row)) {
+            sendUserInput(encoded)
             return
         }
         guard event.buttonNumber == 0 else { return }
@@ -740,8 +742,8 @@ public final class MXTerminalView: NSView {
 
     public override func mouseDragged(with event: NSEvent) {
         let position = cellPosition(from: convert(event.locationInWindow, from: nil))
-        if let encoded = screen.encodeMouseEvent(TermMouseEvent(kind: .move, button: .left, col: position.col, row: position.row)) {
-            sendUserInput(Data(encoded.utf8))
+        if let encoded = screen.encodeMouseEventData(TermMouseEvent(kind: .move, button: .left, col: position.col, row: position.row)) {
+            sendUserInput(encoded)
             return
         }
         guard selectionAnchor != nil else { return }
@@ -751,8 +753,8 @@ public final class MXTerminalView: NSView {
 
     public override func mouseUp(with event: NSEvent) {
         let position = cellPosition(from: convert(event.locationInWindow, from: nil))
-        if let encoded = screen.encodeMouseEvent(TermMouseEvent(kind: .release, button: .left, col: position.col, row: position.row)) {
-            sendUserInput(Data(encoded.utf8))
+        if let encoded = screen.encodeMouseEventData(TermMouseEvent(kind: .release, button: .left, col: position.col, row: position.row)) {
+            sendUserInput(encoded)
         }
     }
 
@@ -805,10 +807,12 @@ public final class MXTerminalView: NSView {
 
     public override func scrollWheel(with event: NSEvent) {
         if event.deltaY == 0 { return }
-        let encoded = screen.encodeMouseEvent(TermMouseEvent(
+        // 滚轮事件坐标必须取指针位置；取光标位置会让开启鼠标跟踪的应用收到错误单元格。
+        let position = cellPosition(from: convert(event.locationInWindow, from: nil))
+        let encoded = screen.encodeMouseEventData(TermMouseEvent(
             kind: event.deltaY > 0 ? .wheelUp : .wheelDown, button: .none,
-            col: screen.cursorX, row: screen.cursorY))
-        if let encoded { sendUserInput(Data(encoded.utf8)) }
+            col: position.col, row: position.row))
+        if let encoded { sendUserInput(encoded) }
     }
 }
 

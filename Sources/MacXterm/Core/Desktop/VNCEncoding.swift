@@ -430,7 +430,8 @@ final class VNCEncodingDecoder {
                 try decodeHextile(x: x, y: y, w: w, h: h, reader: &reader, fb: fb)
             case VNCEncodingID.zrle:
                 try decodeZRLE(x: x, y: y, w: w, h: h, reader: &reader, fb: fb)
-            case VNCEncodingID.tight:
+            case VNCEncodingID.tight, VNCEncodingID.tightPNG:
+                // TightPNG(-260) 只是协商声明：服务器仍按 Tight 线格式发送矩形，PNG 负载走 0x0A 子编码。
                 try decodeTight(x: x, y: y, w: w, h: h, reader: &reader, fb: fb)
             default:
                 throw DesktopError.unsupportedEncoding

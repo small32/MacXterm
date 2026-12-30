@@ -54,7 +54,7 @@ Sources/MacXterm/
     Serial/               串口配置与双向读写
     ZModem/               lrzsz 字节流适配
     TerminalMacro.swift   显式录制与定向回放
-  Resources/Assets/       像素级复刻用 sprite（已脱敏）
+  Resources/Assets/       像素级复刻用 sprite 与满幅应用图标（已脱敏）
 Tests/MacXtermTests/     功能测试（codec / INI / store / service / 终端 / SSH 配置 / 私钥解析 / SFTP 协议 / 凭据 / 连接状态机）
 scripts/bundle-app.py     将 MacXterm 与 FreeRDP 及其依赖打包成独立 .app
 pixel-spec.md             从截图实测反推的像素规格
@@ -78,7 +78,9 @@ python3 scripts/bundle-app.py --freerdp-prefix "$(brew --prefix freerdp)" --app 
 
 发布前可运行 `python3 scripts/check-release.py build/MacXterm.app` 做架构/签名/公证自检；当前本机产物是 arm64 ad-hoc 签名，正式 Developer ID、公证与 Universal 尚未完成。Universal 构建脚本为 `scripts/build-universal.sh`，需要同时含 arm64 与 x86_64 的 FreeRDP 构建（本机 Homebrew FreeRDP 3.35.0 bottle 仅 arm64_tahoe，脚本会明确拒绝而非产出不完整的“Universal”包）。CI 工作流在 `.github/workflows/ci.yml`：macOS 上 `swift build` 后运行仓库内兼容驱动 `scripts/run-xctest-compat.py`，该驱动适用于仅有 Command Line Tools 的环境，托管 CI 尚未在本机验证。
 
-SSH 配置预检：`MacXterm ssh-config <隔离配置路径> --check` 只读输出最终目标、ProxyJump 跳链、严格 known_hosts 目标与被忽略的危险指令摘要；`MACXTERM_SSH_CONFIG` 启用时按跳板机/最终目标分组展示主机密钥指纹，纯 Swift 连接会在状态栏提示该配置未被使用。
+SSH 配置预检：`MacXterm ssh-config <隔离配置路径> --check` 只读输出最终目标、ProxyJump 跳链、严格 known_hosts 目标与被忽略的危险指令摘要。系统 SSH 使用 `MACXTERM_SSH_CONFIG` 时按跳板顺序逐次确认主机密钥，后续主机通过已确认的跳板取密钥，失败不回退直连。请为每个跳板显式配置 `IdentityFile`，或使用获授权的 agent；隧道需用 `/usr/sbin/lsof` 核实监听进程。纯 Swift 连接会在状态栏提示该配置未被使用。
+
+「工具 → 最近传输」可查看 SFTP 上传、下载和 ZModem 记录。失败或取消的 SFTP 任务仅能在原连接上重试；重新连接后请重新发起传输。下载未完成时不提供 Finder 定位，避免误选旧文件。
 
 隔离验证 `MACXTERM_SSH_CONFIG`（只使用 `/tmp` 临时 HOME、临时密钥、两个回环 sshd，不触碰用户真实 `~/.ssh/config`、known_hosts 或凭据）：
 
@@ -143,10 +145,10 @@ RDP 使用独立的 FreeRDP 3 客户端，强制 NLA。用户名通过 `/u:` 传
 swift run MacXterm rdp 'Bookmarks\Demo'
 ```
 
-程序先协商 RDP（X.224 / NLA），再用 TLS 读取证书。受信时走 FreeRDP 严格校验；已记住的同指纹例外跳过提示；探测不可达时按已记住例外离线回退，无例外时停止连接。若证书未通过 macOS 校验，会显示原生 `NSAlert`，列出服务器和端口、证书名称、可复制的 SHA-256 指纹以及失败原因。
+程序先协商 RDP（X.224 / NLA），再用 TLS 读取证书。受信时走 FreeRDP 严格校验；无法取得证书时停止连接，即使已有例外也不跳过探测。若证书未通过 macOS 校验且没有匹配的例外，会显示原生 `NSAlert`，列出服务器和端口、证书名称、可复制的 SHA-256 指纹以及失败原因。
 
 - **取消**（默认，回车或 Esc）：不读取密码、不启动 FreeRDP，也不保存例外。
-- **跳过并记住**：仅在与管理员核对指纹后选择。该主机和端口按当前证书 SHA-256 指纹记住例外并直接使用 `/cert:ignore`；**若服务器更换证书，旧例外失效并重新提示**。其他目标不受影响。
+- **跳过并记住**：仅在与管理员核对完整指纹后选择。例外只适用于该主机、端口和证书的 SHA-256 指纹。FreeRDP 连接时使用 `/cert:deny,fingerprint:sha256:<指纹>`，不再忽略所有证书错误。更换为另一张不受信的证书时需要重新确认。
 
 AppKit 调用方可直接复用弹窗，并在会话期间持有返回的客户端：
 
@@ -161,7 +163,7 @@ let client = try await service.startRDP(for: path, credentials: credentials,
 
 - `SSHForwardingSession` 启动独立的系统 SSH 进程，支持本地、远程和动态 SOCKS 转发。要求主机密钥已受信、可非交互公钥登录，监听请求限定回环地址；远端绑定仍受服务端配置控制。持有对象维持进程，`stop()` 停止。进程存活不代表转发就绪。
 - `SerialPort` 默认 115200、8N1、无流控。接收回调运行在后台队列，非阻塞写入返回字节数，未写部分需重试。等待 `onClose` 后再打开同一设备。
-- **本轮功能完善与边界**：VNC Tight JPEG 按 EXIF 5–8 实际旋转像素、Tight PNG（0x0A PNG 签名）支持解码并复用源尺寸上限，Raw/Hextile/ZRLE 支持 16bpp RGB565 等真彩像素格式（Tight 高级编码仍限协商的 32bpp depth24）；SSH 通过 `SSHAgentSignState` 在状态栏显示等待 ssh-agent 签名并提供“取消等待”，加密私钥使用系统 ssh 时显示回退说明；SFTP 续传前核对临时片段前缀内容（不宣称整文件校验），不一致则从头重传，RENAME 回滚失败时提示备份路径；ZModem 等待提示 `rz (lrz) waiting to receive.` 在渲染与回放路径统一剥离陈旧 `%` 并补换行。3DES-CBC 与 AES-GCM 加密私钥已纯 Swift 支持（仅 ChaCha20-Poly1305 回退系统 ssh）；默认不读取用户 `~/.ssh/config`，显式设置 `MACXTERM_SSH_CONFIG` 后按白名单解析并支持 ProxyJump、ZModem 串口自动接管已接入（默认关闭，需在串口面板显式勾选“启用 ZModem 自动接管”，使用全局变量一次性授权；无物理串口硬件，收发以 PTY + 真实 lrzsz 验证）。
+- **本轮功能完善与边界**：VNC Tight JPEG 按 EXIF 5–8 实际旋转像素、Tight PNG（0x0A PNG 签名）支持解码并复用源尺寸上限，Raw/Hextile/ZRLE 支持 16bpp RGB565 等真彩像素格式（Tight 高级编码仍限协商的 32bpp depth24）；SSH 通过 `SSHAgentSignState` 在状态栏显示等待 ssh-agent 签名并提供“取消等待”，加密私钥使用系统 ssh 时显示回退说明；SFTP 续传前核对临时片段前缀内容（不宣称整文件校验），不一致则从头重传，RENAME 回滚失败时提示备份路径；ZModem 等待提示 `rz (lrz) waiting to receive.` 在渲染与回放路径统一剥离陈旧 `%` 并补换行。3DES-CBC 与 AES-GCM 加密私钥已纯 Swift 支持（仅 ChaCha20-Poly1305 回退系统 ssh）；默认不读取用户 `~/.ssh/config`，显式设置 `MACXTERM_SSH_CONFIG` 后按白名单解析并支持 ProxyJump、ZModem 串口自动接管已接入（默认关闭，需在串口面板显式勾选“启用 ZModem 自动接管”，在串口面板选择发送文件，仅授权当前串口通道一次，关闭即撤销；无物理串口硬件，收发以 PTY + 真实 lrzsz 验证）。
 
 - `ZModemTransfer` 依赖 `brew install lrzsz` 和 macOS `sandbox-exec`。在独立工作线程分别调用 `writeFromPeer`、`readForPeer` 传递原始字节；输出读尽后调用 `finish()`。接收目录需支持硬链接，不覆盖同名文件。手工十六进制中继面板保留；终端流自动接管：`ZModemStreamRouter` 跨分块识别 `**\x18B00`（本地接收）/`**\x18B01`（本地发送），`ZModemAutoSession` 用独立读写队列驱动 lrzsz，`MXTerminalView` 在接管期间暂停渲染与远端键盘输入，结束后恢复并提示结果。结束/失败/取消/断线后进入尾包过滤窗（默认静默 0.6 秒、最长 1.5 秒，`ZModemTailFilter`）：吞掉迟到的 ZFIN/ZACK 等十六进制与二进制控制帧、裸 `**0800000000022d`、`OO` 与连续 CAN，不入终端也不污染 shell 输入；普通终端文本立即显示，新引导头照常开始新会话。自动接管期间入站扫描对端 ZFIN（可跨块、要求完整 CR/LF/0x8a 尾随），出站尾帧闸门（`ZModemOutboundTailGate.swift`）在接收方向只放行首个完整 ZFIN 应答、发送方向只放行首个 `OO`，丢弃 lrzsz 连发的其余收尾帧，避免远端 shell 恢复 tty 后把尾帧当命令写入输入/历史；对端 ZFIN 后到达的提示符/迟到尾包镜像缓存，会话结束时剥离纯协议尾控制并经尾包窗口回放，提示符无需按键立即可见，对端已结束后的取消/teardown 不再向 tty 发 CAN。取消/断线序列为 10 个 CAN（lrzsz 会忽略 5 个 CAN），断线宽限 0.4 秒排空；SSH 退出/断开、本地 PTY 退出（`ZModemTransportWatchdog` 每 50ms 观察）与视图移除都会取消引擎并回收。`ZModemAutoSession` 至多每 0.1 秒汇总字节进度，`MXTerminalView.zModemStatusText/zModemProgressText/zModemBytesSent/zModemBytesReceived` 与状态栏显示**以文件为中心**的主方向进度（接收显示已接收字节/完成后的文件名，发送显示已发送字节与文件大小百分比），不再在终端画布上覆盖悬浮横幅；完成状态提供 `zModemSummary`，状态栏提供“在 Finder 中显示/显示发送文件”入口。`ZModemKnownOutput` 仅对已知 lrzsz `rz (lrz) waiting to receive.` 无换行提示做精确清洗，其他服务器输出原样保留。默认接收目录为 `MACXTERM_ZMODEM_DIR`（非空绝对路径）或 `~/Downloads/MacXterm ZModem`（新建/收紧 0700，拒绝符号链接与受保护路径，同名报错不覆盖）；工具查找顺序 `MACXTERM_LRZSZ_BIN`（目录或直接文件，realpath 校验）→ `/opt/homebrew/bin` → `/usr/local/bin` → `PATH`。ZModem 发送授权已收紧为**按终端窗格、限期（默认 300 秒）、一次性消费**：面板「选择…」只在当前活动窗格上授权该本地文件（`ZModemSendSourceStore.authorize`），分屏/其他标签/其他主机不会取得该授权；远端 B01 到达时若该窗格无有效授权，只产生 `ZModemSendRequest` 并弹窗列出文件、大小与目标主机，选择“允许一次”才转为一次性授权并重放引导头，拒绝则回写 CAN 且不启动引擎。引擎成功启动后授权即消费，面板关闭、SSH 断线/退出、关闭标签或分屏都会撤销该窗格授权与待确认请求。本地 PTY 写入改为原始字节通道（`PtySession.write(data:)`/`TabManager.write(data:to:)`），不再经 `String(decoding:)` 破坏二进制。自动接管覆盖本地 PTY 与 SSH 终端；串口面板（独立 `MXSerialPanelController`）未接入。设置 `LRZSZ_TEST_BIN="$(brew --prefix lrzsz)/bin"` 可启用真实收发测试（`ZModemAutoTests` 41 项：路由、尾包过滤、视图级假引擎、真实 lrzsz 本地自动收发 300000/180000 字节、同名保护、取消清理；`ZModemTailPolicyTests` 5 项：扫描器任意分块/完整双尾随、出站闸门单帧放行与异常残片丢弃；`ZModemLocalTerminalTests` 4 项需真实 lrzsz：真实本地 PTY+隔离 zsh 下 3 MiB 接收、同一会话连续第二次接收、同名冲突失败、600 KB 注入来源发送，逐字节校验写回 PTY 的引擎帧、输入前可见提示符、后续命令输出、隔离 `.zsh_history` 只含真实输入；隔离 sshd 交互式压测连续两次 36/36 共 72/72：接收 9/9、发送 6/6、同名保护 7/7、取消 6/6、断线 3/3、远端一次性命令关闭 5/5）。物理串口验收另用 `MACXTERM_SERIAL_CONFIRM=TX_RX_LOOPBACK` 和 `MACXTERM_SERIAL_DEVICE=/dev/cu.<已确认回环端口>`，未确认设备时跳过；本机只发现调试控制台、蓝牙及一个未识别节点，未打开物理设备。
 转发实测：在 macOS 上用临时 `sshd`、临时公钥和独立 `known_hosts`，设置 `MACXTERM_TEST_SSH_FORWARDING=1` 运行 `ForwardingIntegrationTests.testLoopbackForwarding`。测试验证本地、远程及动态 SOCKS 回环字节和停止回收，不改用户 SSH 配置。
